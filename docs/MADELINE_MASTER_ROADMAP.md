@@ -1,8 +1,9 @@
 # MADELINE MASTER ROADMAP
 
 **Estado del documento:** Referencia oficial y permanente de desarrollo  
-**Rama y commit base auditado:** `main` @ `ab85a2e939802fb8c84caf7b621ec2af4b739956`  
-**Unidad actual en curso / siguiente a implementar:** `Stage 4.3` → `U-4.3C` (diseño técnico en revisión; implementación aún no iniciada)
+**Rama y commit base del repositorio:** `main` @ `21d35b565e9404168262908079b66df4a6940266` (código base publicado previo `ab85a2e939802fb8c84caf7b621ec2af4b739956`; publicación documental previa `9d039121fc068b6a7036f78109dc6b46795c1dde`; cambios de `U-4.3C` en árbol de trabajo local pendientes de publicación)
+**Etapa actual:** `Stage 4 — Núcleo cognitivo` (`Stage 4.3` — `U-4.3C` con cierre técnico local y E2E real CPU-only aprobados; pendiente de publicación Git y validaciones externas)
+**Siguiente unidad prevista:** `Stage 4.4 — U-4.4` (tras revisión del diff y autorización de publicación de `U-4.3C`)
 
 ---
 
@@ -51,30 +52,33 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 14. **Pruebas demostrativas de comportamiento real**, diferenciando unitarias con mocks, integración y validación E2E real.
 15. **Seguridad por defecto y permisos granulares.**
 16. **Documentación sincronizada con el código.**
-17. **Toda publicación requiere revisión de diff y autorización explícita** (sin staging, commits ni push anticipados).
+17. **Toda publicación requiere revisión de diff y autorización explícita** (detalles en la Sección 6).
 
 ---
 
-## 3. Etapas Históricas Confirmadas (Stages 1 a 4)
+## 3. Etapas Históricas y Estado de Stage 4 (Stages 1 a 4)
 
-> Las etapas, unidades y hashes de commits listados a continuación han sido verificados contra `git log` sobre `main`.
+> Las etapas, unidades y hashes de commits listados a continuación han sido verificados dentro del historial alcanzable desde `main` mediante `git log main --format=%H` y `git merge-base --is-ancestor <HASH> main` (los 20 commits referenciados en este documento son ancestros de `main`).
+> **Clasificación oficial:**
+> - **Stages 1–3:** **Completadas** (integradas).
+> - **Stage 4:** **Etapa actual**, con unidades completadas y publicadas (`U-4.1`, `U-4.2A/B/C`, `U-4.3A`, `U-4.3B`), una unidad en cierre técnico local y E2E real CPU-only aprobados (`U-4.3C`, pendiente de publicación Git y validaciones externas) y unidades posteriores pendientes (`U-4.4`, `U-4.5`, `U-4.6`).
 
-### Stage 1 — Confiabilidad
+### Stage 1 — Confiabilidad *(Completada)*
 - **Objetivo:** Garantizar confiabilidad de ejecución, tipado de resultados (`Resultado`, `EstadoResultado`), protección de acciones destructivas, verificación real de ventanas/procesos y modularización inicial de rutas FastAPI.
-- **Estado:** Integrada.
+- **Estado:** Completada (integrada).
 - **Commits de referencia:**
   - `fbf10fb2328710935fd05f439740c9eee621a721` — *Servidor y Deck: modularizar rutas de FastAPI, soporte Hyprland Lua e integración de Teclado RGB*
   - `8e28b251e7586dd5c7111eafe15230f7c168e592` — *feat(router): ampliación del router local y garantías de confiabilidad (Stages 1 y 2)*
 
-### Stage 2 — Router local
+### Stage 2 — Router local *(Completada)*
 - **Objetivo:** Resolver de forma determinista y sin costo de tokens las órdenes frecuentes (multimedia, volumen, apps, ventanas, Bluetooth, clima, capturas, memoria directa, recordatorios, recados).
-- **Estado:** Integrada.
+- **Estado:** Completada (integrada).
 - **Commit de referencia:**
   - `8e28b251e7586dd5c7111eafe15230f7c168e592` — *feat(router): ampliación del router local y garantías de confiabilidad (Stages 1 y 2)*
 
-### Stage 3 — Conversación y contexto
+### Stage 3 — Conversación y contexto *(Completada)*
 - **Objetivo:** Optimización de esquemas y selección de tools, historiales conversacionales aislados por origen (`pc` / `telefono`), contexto verificado de acciones recientes, memoria contextual con TTL, repetición segura y confirmaciones.
-- **Estado:** Integrada.
+- **Estado:** Completada (integrada).
 - **Commits de referencia:**
   - `826d1ba32e6a35b14b251f0d9f49a284974bd8fd` — *feat(groq): optimización de esquemas, selección inteligente de tools y discriminación direccional (Stage 3.1)*
   - `638ad45a1cd36632e2ce5c547857f9b474d8ca9d` — *feat(groq): historial conversacional por origen y contexto verificado de acciones (Stage 3.2)*
@@ -82,10 +86,10 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
   - `ad3761032d7be9c6f1ff8f224eb5030ead851af1` — *fix(stage-3.3): verificar identidad de ventanas por address*
   - `352feac7470f3adf633817764888737fd7aaa8ef` — *fix(context): aislar ultimo_resultado por origen*
 
-### Stage 4 — Núcleo cognitivo
+### Stage 4 — Núcleo cognitivo *(Etapa actual: unidades completadas y pendientes)*
 
-#### Stage 4.1 — Modularización y extracción de responsabilidades (`U-4.1`)
-- **Estado:** Integrada (ejecutada en commits `U-2.1`, `U-2.2`, `U-1`, `U-3.1`, `U-3.2`).
+#### Stage 4.1 — Modularización y extracción de responsabilidades (`U-4.1`) — *Completada*
+- **Estado:** Completada e integrada (ejecutada en commits `U-2.1`, `U-2.2`, `U-1`, `U-3.1`, `U-3.2`).
 - **Commits verificados:**
   - `91a483eca959f47cf49b29640cbd0a77fd85f448` — `U-2.1`: extraer servicios de audio y multimedia a `server/services/audio.py`.
   - `ba388c66432bffa92dff70be8e01682a3803e380` — `U-2.2`: extraer telemetría, sensores y energía a `server/services/system.py`.
@@ -93,58 +97,124 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
   - `062c7594f656e75367d7e8c832700a0373897472` — `U-3.1`: extraer servicio de capturas a `server/services/screen.py` y desacoplar routers.
   - `38831148b837ab117455a92a9433f5e497613501` — `U-3.2`: extraer servicio de voz a `server/services/tts.py` y garantizar terminación segura.
 
-#### Stage 4.2 — Abstracción del proveedor LLM y desacoplamiento de Groq (`U-4.2`)
-- **Estado:** Publicada y sincronizada en `main`.
+#### Stage 4.2 — Abstracción del proveedor LLM y desacoplamiento de Groq (`U-4.2`) — *Completada*
+- **Estado:** Completada y publicada en `main`.
 - **Commits verificados:**
   - `acb0d69867079aa09468eeb3fb9a8af13cc31b4d` — `U-4.2A`: definir contratos neutrales (`LLMProvider`, `LLMRequest`, `LLMResponse`, etc.) y adaptador `GroqProvider`.
   - `bf1310600d1246f1f66f7c72722852f330563646` — `U-4.2A` (fix): endurecer validaciones de contratos.
   - `65aecdc9fd5ffcf4d93680d44371212e2a9503ba` — `U-4.2B`: integrar proveedor agnóstico en el núcleo conversacional (`procesar_mensaje`, `resumir_busqueda`).
   - `731dbbda7d75b3a3c29f1aef14adef77a34e0ecd` — `U-4.2C`: completar abstracción de visión y STT (`STTProvider`, `GroqSTTProvider`, `analizar_pantalla`), preservando contratos Android/Flutter. (Validación reportada en su cierre: 488/488 pruebas unitarias/integración con mocks).
 
-#### Stage 4.3 — Ollama y gobernanza de recursos (`U-4.3`)
-- **`U-4.3A` — Publicada:** `0aff4fbdaedebddd6675a2caf0332626424e90bc` (`feat(resource_manager): implementar gobernanza de recursos y admision local (U-4.3A)`).
+#### Stage 4.3 — Ollama y gobernanza de recursos (`U-4.3`) — *En curso*
+- **`U-4.3A` — Completada y publicada:** `0aff4fbdaedebddd6675a2caf0332626424e90bc` (`feat(resource_manager): implementar gobernanza de recursos y admision local (U-4.3A)`).
   - `ResourceManager` en `server/services/resource_manager.py`: admisión/continuidad, detección multinivel de juegos, umbrales RAM/CPU/GPU, no administra procesos externos. (Validación reportada: 524/524 pruebas).
-- **`U-4.3B` — Publicada (base oficial actual):** `ab85a2e939802fb8c84caf7b621ec2af4b739956` (`feat(llm): implementar OllamaProvider aislado CPU-only y coordinador local (U-4.3B)`).
-  - Incluye `server/services/llm/coordinator.py` (`OllamaCoordinator`), `server/services/llm/factory.py` (`crear_proveedor_llm`), `server/services/llm/providers/ollama.py` (`OllamaProvider` CPU-only), `server/services/llm/providers/ollama_lifecycle.py` (`OllamaServerManager` con `systemd --user`, `PrivateUsers`, `InaccessiblePaths=/sys/fs/cgroup`, `KillMode=control-group`, pidfd/cgroup/socket, `nvidia-smi`, `keep_alive`) y `tests/test_services_ollama.py` (53 pruebas específicas; 577/577 pruebas globales con mocks verificadas sobre `HEAD`).
-  - **Pendiente de validación real:** repetir prueba E2E real con `systemd --user` y Ollama sobre la versión corregida final.
-- **`U-4.3C` — Siguiente unidad prevista (NO iniciada):**
-  - Coordinación de `server/memoria.py` con `OllamaCoordinator` / `OllamaServerManager` (puerto gestionado `11435`, sin depender de `11434`, prioridad conversacional, sin arrancar Ollama solo por embeddings, preservando SQLite y respaldo por palabras clave, sin bloquear el event loop).
-  - Integración en el ciclo de vida (`lifespan`) de FastAPI (inicialización única vía `crear_proveedor_llm`, shutdown ordenado y drenaje).
-  - Selección independiente de proveedores por modalidad:
-    - `MADELINE_LLM_PROVIDER=groq` → Conversación: Groq, Visión: Groq, STT: Groq.
-    - `MADELINE_LLM_PROVIDER=ollama` → Conversación: Ollama (CPU-only), Visión: Groq, STT: Groq, Embeddings: Ollama coordinado vía U-4.3B.
+- **`U-4.3B` — Completada y publicada (base técnica de código actual):** `ab85a2e939802fb8c84caf7b621ec2af4b739956` (`feat(llm): implementar OllamaProvider aislado CPU-only y coordinador local (U-4.3B)`).
+  - **Implementación completada y publicada:** incluye `server/services/llm/coordinator.py` (`OllamaCoordinator`), `server/services/llm/factory.py` (`crear_proveedor_llm`), `server/services/llm/providers/ollama.py` (`OllamaProvider` CPU-only), `server/services/llm/providers/ollama_lifecycle.py` (`OllamaServerManager` con `systemd --user`, `PrivateUsers`, `InaccessiblePaths=/sys/fs/cgroup`, `KillMode=control-group`, pidfd/cgroup/socket, `nvidia-smi`, `keep_alive`) y `tests/test_services_ollama.py`.
+  - **Suite automatizada aprobada con mocks:** 53/53 pruebas específicas y 577/577 globales con mocks según la evidencia histórica reportada y verificada sobre `ab85a2e939802fb8c84caf7b621ec2af4b739956`.
+  - **Validación E2E real con Ollama y `systemd --user`:** pendiente históricamente en el cierre de `U-4.3B`; ya quedó ejecutada posteriormente sobre la integración completa de `U-4.3C` (5/5 escenarios aprobados en hardware del usuario).
+- **`U-4.3C` — Cierre técnico local y E2E real CPU-only aprobados (pendiente de publicación Git y validaciones externas):**
+  - Coordinación de `server/memoria.py` con `OllamaCoordinator` / `OllamaServerManager`, integración del ciclo de vida (`lifespan` + `MadelineRuntime`) de FastAPI y selección independiente de proveedores por modalidad (`MADELINE_LLM_PROVIDER=groq` vs. `ollama`).
+  - **Unidad única:** `U-4.3C` es una sola unidad oficial del roadmap (no se crean `U-4.3D`, `U-4.3E` ni subunidades adicionales); su trabajo interno se estructuró en los bloques verificables `C1`–`C5` (Sección 3.2).
+  - **Bloques `C1`–`C5`:** `SATISFACTORIO` (incluyendo resolución auditada de `_terminar_por_identidad_kernel()` fail-closed con `cgroup.kill` + `pidfd_send_signal` sin `StopUnit`).
+  - **Suite oficial aislada (mocks/fakes):** **`702/702 OK`** vía `bash tests/ejecutar_aisladas.sh` (`Marca real del avatar: metadatos sin cambios.`).
+  - **Validación E2E real en hardware del usuario** (CachyOS, i5-7300HQ, GTX 1050 intacta, `systemd --user`): **`5/5` escenarios aprobados**:
+    1. `C2` no-arranque por embeddings con unidad inactiva.
+    2. Chat real CPU-only (`llama3:8b-instruct-q4_0`) con `size_vram=0` y `nvidia-smi` limpio.
+    3. Embeddings reales (`embeddinggemma:latest`, `dim=768`) con `size_vram=0`.
+    4. Bloqueo por perfil `JUEGO`.
+    5. Apagado real verificado por kernel en `0.11 s` (puerto `11435` cerrado, 0 unidades activas, PID externo `768` intacto, `worker_bg_activo=false` y avatar intacto).
+  - **Pendientes externos / no ejecutados (no declarados completados):** `cd mobile && flutter test` (impedimento comprobado: `flutter` no está instalado en el entorno), validación manual en vivo con API real de Groq y app Android física, y publicación Git (`git add`/`commit`/`push`, Nivel 3).
 
-#### Stage 4.4 — Estado conversacional (`U-4.4`)
+#### Stage 4.4 — Estado conversacional (`U-4.4`) — *Pendiente*
 - **Estado:** Pendiente (posterior a `U-4.3C`). Evolución formal del estado conversacional más allá de ventanas temporales simples y confirmaciones puntuales.
 
-#### Stage 4.5 — Desambiguación (`U-4.5`)
+#### Stage 4.5 — Desambiguación (`U-4.5`) — *Pendiente*
 - **Estado:** Pendiente. Desambiguación e interpretación estructurada de intenciones antes de ejecutar acciones o invocar herramientas.
 
-#### Stage 4.6 — Integración y validación (`U-4.6`)
+#### Stage 4.6 — Integración y validación (`U-4.6`) — *Pendiente*
 - **Estado:** Pendiente. Integración completa del núcleo cognitivo de Stage 4 y validación end-to-end antes de abrir Stage 5.
 
-### 3.1. Tabla de referencia rápida de commits verificados
+### 3.1. Tabla de referencia rápida de etapas, unidades y commits verificados
 
 | Etapa / Unidad | Estado | Commit (40 hex) |
 |---|---|---|
-| Stage 1 (modularización/base) | Integrada | `fbf10fb2328710935fd05f439740c9eee621a721` |
-| Stages 1 y 2 | Integrada | `8e28b251e7586dd5c7111eafe15230f7c168e592` |
-| Stage 3.1 | Integrada | `826d1ba32e6a35b14b251f0d9f49a284974bd8fd` |
-| Stage 3.2 | Integrada | `638ad45a1cd36632e2ce5c547857f9b474d8ca9d` |
-| Stage 3.3 | Integrada | `37c4970c5c5def4916e193d9d399e93d1d038021` |
-| Stage 3.3 (fixes) | Integrada | `ad3761032d7be9c6f1ff8f224eb5030ead851af1`, `352feac7470f3adf633817764888737fd7aaa8ef` |
-| Stage 4.1 (`U-2.1`) | Integrada | `91a483eca959f47cf49b29640cbd0a77fd85f448` |
-| Stage 4.1 (`U-2.2`) | Integrada | `ba388c66432bffa92dff70be8e01682a3803e380` |
-| Stage 4.1 (`U-1`) | Integrada | `bed585177ad1a83ca98a0b7d837160b66fef9194` |
-| Stage 4.1 (`U-3.1`) | Integrada | `062c7594f656e75367d7e8c832700a0373897472` |
-| Stage 4.1 (`U-3.2`) | Integrada | `38831148b837ab117455a92a9433f5e497613501` |
-| Stage 4.2 (`U-4.2A`) | Publicada | `acb0d69867079aa09468eeb3fb9a8af13cc31b4d` |
-| Stage 4.2 (`U-4.2A` fix) | Publicada | `bf1310600d1246f1f66f7c72722852f330563646` |
-| Stage 4.2 (`U-4.2B`) | Publicada | `65aecdc9fd5ffcf4d93680d44371212e2a9503ba` |
-| Stage 4.2 (`U-4.2C`) | Publicada | `731dbbda7d75b3a3c29f1aef14adef77a34e0ecd` |
-| Stage 4.3 (`U-4.3A`) | Publicada | `0aff4fbdaedebddd6675a2caf0332626424e90bc` |
-| Stage 4.3 (`U-4.3B`) | Publicada | `ab85a2e939802fb8c84caf7b621ec2af4b739956` |
-| Stage 4.3 (`U-4.3C`) | Pendiente (siguiente) | — |
+| Stage 1 (modularización/base) | Completada | `fbf10fb2328710935fd05f439740c9eee621a721` |
+| Stages 1 y 2 | Completada | `8e28b251e7586dd5c7111eafe15230f7c168e592` |
+| Stage 3.1 | Completada | `826d1ba32e6a35b14b251f0d9f49a284974bd8fd` |
+| Stage 3.2 | Completada | `638ad45a1cd36632e2ce5c547857f9b474d8ca9d` |
+| Stage 3.3 | Completada | `37c4970c5c5def4916e193d9d399e93d1d038021` |
+| Stage 3.3 (fixes) | Completada | `ad3761032d7be9c6f1ff8f224eb5030ead851af1`, `352feac7470f3adf633817764888737fd7aaa8ef` |
+| Stage 4.1 (`U-2.1`) | Completada | `91a483eca959f47cf49b29640cbd0a77fd85f448` |
+| Stage 4.1 (`U-2.2`) | Completada | `ba388c66432bffa92dff70be8e01682a3803e380` |
+| Stage 4.1 (`U-1`) | Completada | `bed585177ad1a83ca98a0b7d837160b66fef9194` |
+| Stage 4.1 (`U-3.1`) | Completada | `062c7594f656e75367d7e8c832700a0373897472` |
+| Stage 4.1 (`U-3.2`) | Completada | `38831148b837ab117455a92a9433f5e497613501` |
+| Stage 4.2 (`U-4.2A`) | Completada y publicada | `acb0d69867079aa09468eeb3fb9a8af13cc31b4d` |
+| Stage 4.2 (`U-4.2A` fix) | Completada y publicada | `bf1310600d1246f1f66f7c72722852f330563646` |
+| Stage 4.2 (`U-4.2B`) | Completada y publicada | `65aecdc9fd5ffcf4d93680d44371212e2a9503ba` |
+| Stage 4.2 (`U-4.2C`) | Completada y publicada | `731dbbda7d75b3a3c29f1aef14adef77a34e0ecd` |
+| Stage 4.3 (`U-4.3A`) | Completada y publicada | `0aff4fbdaedebddd6675a2caf0332626424e90bc` |
+| Stage 4.3 (`U-4.3B`) | Completada y publicada (suite con mocks 577/577; E2E real pendiente) | `ab85a2e939802fb8c84caf7b621ec2af4b739956` |
+| Stage 4.3 (`U-4.3C`) | Cierre técnico local (suite 702/702 OK + E2E real CPU-only 5/5 OK; pendiente publicación y pruebas externas) | — (pendiente de publicación) |
+| Stage 4.4 (`U-4.4`) | Pendiente | — |
+| Stage 4.5 (`U-4.5`) | Pendiente | — |
+| Stage 4.6 (`U-4.6`) | Pendiente | — |
+
+> **Historial documental independiente:** la publicación inicial de `docs/MADELINE_MASTER_ROADMAP.md` (fuera de las filas de etapas/unidades) quedó registrada en el commit `9d039121fc068b6a7036f78109dc6b46795c1dde` sobre `main`. Posteriormente, `21d35b565e9404168262908079b66df4a6940266` activó localmente `AGENTS.md`, `.agents/ORCHESTRATOR.md` y perfiles en `main`.
+
+### 3.2. Descomposición interna y criterios de aceptación de `U-4.3C`
+
+`U-4.3C` se mantiene como **una única unidad oficial del roadmap** (no crea `U-4.3D`, `U-4.3E` ni unidades adicionales). Su trabajo se organiza internamente en cinco bloques verificables:
+
+1. **C1 — Selección de proveedores y modalidades:**
+   - Conectar la factory real (`crear_proveedor_llm()`) en `server/madeline_server.py`.
+   - Mantener **Groq** como proveedor predeterminado.
+   - Permitir **Ollama** cuando se seleccione explícitamente (`MADELINE_LLM_PROVIDER=ollama`), sin fallback automático Groq → Ollama.
+   - Mantener **Visión** (`analizar_pantalla`) y **STT** (`/comando_audio`) en **Groq**.
+   - Preservar la inyección de dependencias (`obtener_*_provider` / `fijar_*_provider`) y la compatibilidad de tests.
+2. **C2 — Integración de memoria con `OllamaCoordinator`:**
+   - Eliminar el uso directo del endpoint externo `127.0.0.1:11434` en `server/memoria.py` para embeddings.
+   - Utilizar exclusivamente la unidad gestionada y verificada (`11435` por defecto vía `OllamaServerManager` + `OllamaCoordinator`).
+   - Respetar `ResourceManager`, prioridad de conversación (`slot_embedding`) y perfil `JUEGO`.
+   - No iniciar Ollama únicamente para generar embeddings.
+   - Mantener degradación segura a búsqueda por palabras clave (`_por_palabras_clave`) y `embedding=NULL` en SQLite cuando no haya disponibilidad.
+3. **C3 — Operaciones de memoria y concurrencia:**
+   - Evitar bloqueos del event loop de FastAPI.
+   - Mantener las interfaces síncronas existentes de `server/memoria.py` cuando sea apropiado.
+   - Ejecutar operaciones bloqueantes fuera del event loop (`asyncio.to_thread` / worker acotado).
+   - Proteger correctamente el acceso concurrente a SQLite.
+   - No introducir workers permanentes innecesarios.
+4. **C4 — Lifecycle de FastAPI:**
+   - Inicialización ordenada y única en `lifespan`.
+   - Cierre ordenado de los componentes propios de Madeline (`memoria`, proveedor LLM, `OllamaServerManager`).
+   - Cancelación y drenaje de tareas de memoria en shutdown (contemplando únicamente el drenaje mínimo necesario en reinicio, sin reestructurar el mecanismo de reinicio).
+   - Compatibilidad con los modos de ejecución (`uvicorn`, `__main__`) y los tests existentes (`TestClient`).
+   - No introducir procesos o servicios duplicados.
+5. **C5 — Validación:**
+   - Tests unitarios y de integración.
+   - Compatibilidad con los contratos existentes y Android/Flutter.
+   - Validación del comportamiento de ambos proveedores (`groq` y `ollama`).
+   - Pruebas reales con Ollama gestionado (`systemd --user`) cuando el entorno lo permita.
+   - Registrar explícitamente las pruebas que no puedan ejecutarse y distinguirlas de pruebas con mocks.
+
+#### Criterios de aceptación verificables de `U-4.3C`
+`U-4.3C` **no** puede declararse completada hasta disponer de evidencia de todos los siguientes criterios:
+- [x] Groq sigue siendo el proveedor predeterminado.
+- [x] Ollama funciona cuando se selecciona explícitamente (`MADELINE_LLM_PROVIDER=ollama`).
+- [x] No existe selección/fallback automático Groq → Ollama.
+- [x] Visión y STT siguen utilizando Groq.
+- [x] La factory (`crear_proveedor_llm`) es la fuente real de selección del proveedor de conversación.
+- [x] Los embeddings utilizan exclusivamente Ollama gestionado mediante `OllamaCoordinator` (sin endpoint externo `11434`).
+- [x] No se inicia Ollama exclusivamente por una solicitud de embeddings.
+- [x] No se utiliza GPU para inferencia Ollama (`num_gpu=0` y verificación fail-closed).
+- [x] Las operaciones de memoria no bloquean el event loop.
+- [x] El acceso concurrente a SQLite está protegido.
+- [x] El shutdown no deja workers ni procesos propios de Madeline huérfanos.
+- [ ] Se conserva la compatibilidad de la API y de Android/Flutter *(contratos HTTP backend verificados en suite Python `702/702 OK`; pendiente `flutter test` por ausencia del SDK Flutter en el entorno y validación manual con app Android real)*.
+- [x] Los tests existentes continúan funcionando.
+- [x] Las pruebas E2E reales se distinguen explícitamente de las pruebas con mocks.
+
+> **Estado diferenciado (Sección 6.2):** `U-4.3C` cuenta con **cierre técnico local** (implementación `C1`–`C5`, suite aislada `702/702 OK` y validación E2E real CPU-only `5/5 OK` en hardware del usuario). Permanecen pendientes las **validaciones externas** (`flutter test`, Groq API real y app Android física) y la **publicación Git** (revisión de diff y autorización explícita Nivel 3).
 
 ---
 
@@ -247,6 +317,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C`.
 - **Prioridad:** Alta.
 - **Recomendación:** Conectar `crear_proveedor_llm()` dentro del ciclo de vida (`lifespan`) de FastAPI en `U-4.3C`, respetando inyecciones de tests vía `fijar_llm_provider()`.
+- **Estado tras U-4.3C (local, pendiente de publicación):** resuelto en `server/madeline_server.py` (`crear_proveedor_llm()` conectado en `lifespan` / `_crear_proveedores`).
 
 #### Hallazgo A-02 — Acceso directo al global `llm_provider` y `model=MODEL` ("openai/gpt-oss-120b") incompatible con Ollama
 - **Archivo y ubicación:** `server/madeline_server.py:62`, `4429-4436` (`resumir_busqueda`), `4876-4899` (`procesar_mensaje`)
@@ -256,6 +327,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C`.
 - **Prioridad:** Crítica para `U-4.3C`.
 - **Recomendación:** Resolver el proveedor mediante `obtener_llm_provider()` y enviar `model=MODEL` solo si el proveedor es `"groq"` (o `None` para que cada proveedor use su `default_model`).
+- **Estado tras U-4.3C (local, pendiente de publicación):** resuelto (`obtener_llm_provider()` y modelo resuelto por proveedor sin enviar `"openai/gpt-oss-120b"` a Ollama).
 
 #### Hallazgo A-03 — `analizar_pantalla()` acoplado a `obtener_llm_provider()` rompería visión al seleccionar Ollama
 - **Archivo y ubicación:** `server/madeline_server.py:778-784`, `server/services/llm/providers/ollama.py:838-849`, `tests/test_llm_core_integration.py:859-880`
@@ -265,6 +337,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C`.
 - **Prioridad:** Alta.
 - **Recomendación:** Incorporar `obtener_vision_provider()` / `fijar_vision_provider()` en `madeline_server.py` usando `GroqProvider` para visión cuando el proveedor conversacional sea Ollama (preservando delegación en dobles de prueba inyectados vía `fijar_llm_provider` si no hay override explícito de visión).
+- **Estado tras U-4.3C (local, pendiente de publicación):** resuelto (visión y STT permanecen en Groq preservando inyección para pruebas).
 
 #### Hallazgo A-04 — Requisito incondicional de `GROQ_API_KEY` y cliente `Groq` global al importar
 - **Archivo y ubicación:** `server/madeline_server.py:52-58`, `4390-4418` (`_llamar_groq` legacy)
@@ -274,6 +347,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C` (evaluar política de validación) / Stage 4.6.
 - **Prioridad:** Media.
 - **Recomendación:** Confirmar con el usuario si `GROQ_API_KEY` sigue siendo obligatoria al arranque (por Visión + STT) o si se difiere el error hacia Visión/STT cuando `MADELINE_LLM_PROVIDER=ollama`. No existen coordinadores ni `OllamaServerManager` duplicados actualmente en el repositorio.
+- **Estado tras U-4.3C (local, pendiente de publicación):** mitigado parcialmente en `_crear_proveedores` (la política de `GROQ_API_KEY` para visión/STT se mantiene documentada; deuda de import/legacy para Stage 4.6).
 
 ---
 
@@ -287,6 +361,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C`.
 - **Prioridad:** Alta.
 - **Recomendación:** Inyectar desde `lifespan` el contexto compartido (`OllamaCoordinator`, `OllamaServerManager`, `ResourceManager`, `keep_alive`), exigir unidad gestionada activa y verificada en `11435` sin arrancarla por embeddings, adquirir `slot_embedding` + `marcar_running`, forzar `num_gpu=0` y verificar aislamiento, degradando a `None` (palabras clave) en caso contrario.
+- **Estado tras U-4.3C (local, pendiente de publicación):** resuelto (`server/memoria.py` usa exclusivamente la unidad gestionada `11435` coordinada por `OllamaCoordinator` / `ResourceManager`, sin `11434`, sin auto-arranque y compartiendo `MADELINE_OLLAMA_KEEP_ALIVE`).
 
 #### Hallazgo B-02 — Bloqueo del event loop por operaciones síncronas de memoria y threads en segundo plano sin gobierno
 - **Archivo y ubicación:** `server/madeline_server.py:3810-3818` (`ejecutar_comandos_locales_async`), `3153-3175`, `5218`; `server/memoria.py:212-214` (`guardar_en_segundo_plano`), `315-331` (`rellenar_embeddings`)
@@ -296,6 +371,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C`.
 - **Prioridad:** Alta.
 - **Recomendación:** Mantener `memoria.py` síncrono; ejecutar `memoria_guardar`/`memoria_olvidar`/`memoria_consultar` vía `await asyncio.to_thread(...)` en `ejecutar_comandos_locales_async`; usar un único worker secuencial acotado con evento de parada (`detener_tareas_memoria()`) en `memoria.py` y ceder inmediatamente en `rellenar_embeddings()` cuando `slot_embedding` o `ResourceManager` denieguen acceso.
+- **Estado tras U-4.3C (local, pendiente de publicación):** resuelto (operaciones bloqueantes de memoria fuera del event loop y worker efímero acotado/drenable en shutdown).
 
 #### Hallazgo B-03 — Persistencia y concurrencia de SQLite en `memoria.py`
 - **Archivo y ubicación:** `server/memoria.py:50-71` (`_db`, `_lock`), `189-209`, `315-331`
@@ -305,6 +381,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C` (proteger lectura de `recuerdos_sobre` bajo `_lock`) y Stage 8 (evaluar WAL/timeout).
 - **Prioridad:** Media.
 - **Recomendación:** Proteger toda operación sobre `_db()` con `_lock` en `U-4.3C` y serializar escrituras en segundo plano mediante un único worker secuencial.
+- **Estado tras U-4.3C (local, pendiente de publicación):** resuelto en el alcance de `U-4.3C` (protección concurrente SQLite, `busy_timeout`/WAL y `rollback()` atómico).
 
 ---
 
@@ -318,15 +395,19 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 4.3 — `U-4.3C`.
 - **Prioridad:** Alta.
 - **Recomendación:** Definir `lifespan` en `madeline_server.py` (respetando inicializaciones/overrides en pruebas que usan `TestClient(app)` sin `with`).
+- **Estado tras U-4.3C (local, pendiente de publicación):** resuelto (`lifespan` + `MadelineRuntime` en `server/core/runtime.py` con orden y cierre verificado).
 
 #### Hallazgo C-02 — `reiniciar_servidor_madeline()` ejecuta `os.execv` sin cerrar FastAPI ni drenar Ollama/memoria
 - **Archivo y ubicación:** `server/madeline_server.py:341-359`
 - **Clasificación:** Defecto potencial / Deuda técnica.
 - **Estado comprobado:** Dispara `threading.Timer(6, _reemplazar_proceso_madeline)` y llama a `os.execv(sys.executable, ...)`. `os.execv` reemplaza la imagen del proceso sin ejecutar handlers `atexit` ni `lifespan` shutdown de FastAPI.
 - **Consecuencia técnica:** Si una unidad transitoria `madeline-ollama-11435-*.service` estuviera activa, quedaría huérfana tras un autodespliegue/reinicio por voz hasta que expire o falle el puerto `11435` al reintentar.
-- **Etapa / unidad:** Stage 4.3 (`U-4.3C` mitigación básica de drenaje) / Stage 7 (lifecycle de servidor y trabajos).
-- **Prioridad:** Media-Alta (Alta cuando se opere habitualmente con Ollama gestionado).
-- **Recomendación:** Antes de `os.execv` (o vía señal de salida controlada hacia el supervisor / `lifespan`), detener `memoria` y `llm_provider.aclose()` de forma síncrona/segura (p. ej. `server_manager.detener()`).
+- **Etapa / unidad:**
+  - **Drenaje mínimo (protección de recursos gestionados):** evaluar en el diseño de `U-4.3C` (`C4`) qué drenaje mínimo síncrono/acotado resulta necesario antes de `os.execv` (p. ej. señalar parada de memoria y detener la unidad gestionada Ollama si estuviera activa). **No autoriza una reestructuración completa del mecanismo de reinicio dentro de `U-4.3C`.**
+  - **Mejoras estructurales del supervisor y recuperación de trabajos:** permanecen en **Stage 7**, sin adelantarse.
+- **Prioridad:** Media-Alta (en su alcance acotado de drenaje cuando se opere con Ollama gestionado).
+- **Recomendación:** Determinar en la planificación técnica de `U-4.3C` el drenaje mínimo imprescindible para no dejar huérfanos los recursos propios de Madeline, posponiendo cualquier rediseño del supervisor y recuperación tras reinicios a `Stage 7`.
+- **Estado tras U-4.3C (local, pendiente de publicación):** drenaje mínimo acotado abordado dentro de `U-4.3C`; la reestructuración del supervisor y recuperación tras reinicios permanecen en `Stage 7`.
 
 #### Hallazgo C-03 — Recordatorios hablados son efímeros en RAM sin persistencia ni cancelación
 - **Archivo y ubicación:** `server/madeline_server.py:447-467` (`RECORDATORIOS_ACTIVOS`)
@@ -377,16 +458,16 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Archivo y ubicación:** `server/routers/deck.py:45-75` (`deck_accion_endpoint`), `server/madeline_server.py:5176-5196` (`DECK_ACCIONES`) frente a `4924-4931`
 - **Clasificación:** Defecto actual confirmado de seguridad / integridad (fuera de `U-4.3C`, reportado por regla de criticidad).
 - **Estado comprobado:** En `procesar_mensaje`, `control_energia` (`apagar`/`reiniciar`) obliga a pasar por `memoria_contexto.fijar_confirmacion(...)`. Sin embargo, `POST /deck/accion` ejecuta directamente `system.control_energia(**accion.args)` (`debian/systemd poweroff/reboot`) y `cerrar_todo()` sin confirmación previa ni política diferenciada.
-- **Consecuencia técnica:** Cualquier petición HTTP autorizada (o cualquiera en la red local si `MADELINE_TOKEN` está vacío) puede apagar el PC instantáneamente mediante un solo POST a `/deck/accion`.
+- **Consecuencia técnica:** **Defecto confirmado:** `/deck/accion` ejecuta acciones destructivas (`control_energia`, `cerrar_todo`) sin exigir confirmación propia verificada en backend. **Alcance de acceso:** quién pueda invocarlo depende de la autenticación efectiva y de la accesibilidad real de red descritas en `F-02`.
 - **Etapa / unidad:** Corrección transversal / Stage 1–3 (contrato de seguridad) y Stage 8 (endurecimiento); **requiere decisión del usuario sobre si se corrige antes de Stage 5** (verificando impacto en la app móvil `pantalla_deck.dart`).
 - **Prioridad:** Alta (riesgo de pérdida de datos del usuario).
 - **Recomendación:** Exigir confirmación explícita (o bandera de confirmación verificada en UI/backend) para `control_energia` y `cerrar_todo` también en `/deck/accion`.
 
-#### Hallazgo F-02 — Servidor abierto a toda la LAN si `MADELINE_TOKEN` está vacío y rutas `/captura/` y `/audios/` sin token
+#### Hallazgo F-02 — Servidor enlazado a todas las interfaces y sin autenticación efectiva cuando `MADELINE_TOKEN` está vacío (rutas `/captura/` y `/audios/` sin token)
 - **Archivo y ubicación:** `server/madeline_server.py:167-188` (`verificar_token`, `RUTAS_SIN_TOKEN`), `5219` (`host="0.0.0.0"`)
 - **Clasificación:** Deuda técnica / Riesgo de seguridad por defecto.
 - **Estado comprobado:** El servidor escucha en `0.0.0.0:8000`. Si `MADELINE_TOKEN` está vacío en `.env`, el middleware deja pasar **todas** las peticiones remotas sin autenticación (solo imprime un aviso en consola). Además, `RUTAS_SIN_TOKEN = ("/audios/", "/captura/")` exime de token desde la red a cualquier archivo de captura/audio por nombre aleatorio (aunque `/bandeja/{id}` sí pide token).
-- **Consecuencia técnica:** En redes WiFi compartidas o no confiables, un olvido al configurar `MADELINE_TOKEN` expone ejecución de acciones, lectura de calendario/recados, capturas de pantalla y apagado del PC a toda la subred.
+- **Consecuencia técnica:** En código está comprobado que el middleware omite la autenticación cuando `MADELINE_TOKEN` está vacío y excluye `/audios/` y `/captura/` en `RUTAS_SIN_TOKEN`. El acceso efectivo desde otros equipos depende de las interfaces activas, firewall, router y conectividad del entorno (pendientes de verificación). Existe riesgo de acceso no autorizado desde redes alcanzables —incluyendo ejecución de acciones y lectura de endpoints— así como riesgo asociado en las rutas excluidas de autenticación (`/audios/`, `/captura/`) frente a peticiones sin cabecera `X-Madeline-Token`.
 - **Etapa / unidad:** Stage 8 (Seguridad y permisos) o corrección puntual autorizada por el usuario.
 - **Prioridad:** Alta (política segura por defecto).
 - **Recomendación:** Política segura por defecto propuesta: si `MADELINE_TOKEN` está vacío, aceptar **únicamente** loopback (`127.0.0.1`, `::1`) o enlazar a `127.0.0.1` salvo opt-in explícito para acceso LAN con token obligatorio; en Stage 8/9 unificar autenticación para media/capturas mediante token de un solo uso o cabecera firmada.
@@ -399,6 +480,29 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Stage 6 (Control seguro de aplicaciones y procesos) / Stage 8.
 - **Prioridad:** Media-Alta.
 - **Recomendación:** Migrar hacia cierre por `pid` / `address` de Hyprland o nombre exacto de binario + verificación de UID, y pedir confirmación si afecta múltiples instancias.
+
+#### Tratamiento obligatorio y auditoría específica para `F-01` y `F-02`
+- **Auditoría específica requerida:** Ambos hallazgos (`F-01` y `F-02`) requieren una auditoría específica de seguridad antes de implementar cambios. No se implementan correcciones dentro de esta tarea documental y **no debe asumirse que su solución pertenece automáticamente a `U-4.3C`** ni se altera el alcance de `U-4.3C`.
+- **Requisitos de auditoría para `F-01` — Operaciones destructivas:**
+  - Las operaciones destructivas (`control_energia`, `cerrar_todo` en `/deck/accion`) requieren autorización explícita.
+  - La autorización debe comprobarse en el **backend**; no basta con que la aplicación Android o la interfaz muestren un diálogo de confirmación.
+  - Deben revisarse los consumidores existentes (`mobile/lib/pantalla_deck.dart`, `mobile/lib/conexion.dart`, clientes locales) y mantenerse los contratos legítimos.
+  - No implementar ninguna corrección ahora.
+- **Requisitos de auditoría para `F-02` — Autenticación y exposición de red:**
+  - La auditoría debe distinguir explícitamente los siguientes planos (sin afirmar que escuchar en `0.0.0.0` implique automáticamente exposición pública a Internet):
+    1. Dirección de escucha del servidor (`0.0.0.0`).
+    2. Accesibilidad real desde la red local (LAN).
+    3. Posible accesibilidad desde Internet.
+    4. Reglas de firewall, router/NAT y entorno de despliegue.
+    5. Comportamiento del middleware cuando `MADELINE_TOKEN` está vacío.
+    6. Rutas excluidas de autenticación en `RUTAS_SIN_TOKEN`, incluidas `/audios/` y `/captura/`.
+    7. Compatibilidad con los consumidores Android (`mobile/`) y clientes locales autorizados (`scripts/`).
+  - En dicha auditoría deben separarse claramente:
+    - **Hallazgos comprobados en código:** escucha en `0.0.0.0:8000`, omisión de verificación de token cuando `MADELINE_TOKEN` está vacío, y exclusión de `/audios/` y `/captura/` en `verificar_token`.
+    - **Riesgos potenciales:** acceso no autorizado en LAN compartida o exposición mayor si existiera redirección/apertura de puertos.
+    - **Aspectos pendientes de verificación:** reglas activas de firewall en el host, configuración del router/entorno de red y comportamiento de cabeceras en reproducción de medios/capturas de Android.
+  - Mantener la política segura por defecto como objetivo de diseño y no implementar correcciones ahora.
+- **Compuerta obligatoria previa a Stage 5:** Antes de iniciar `Stage 5`, `F-01` y `F-02` deben estar resueltos **o** contar con una decisión explícita, documentada y justificada del usuario que autorice continuar.
 
 ---
 
@@ -416,6 +520,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - **Etapa / unidad:** Sincronización documental al cerrar `U-4.3C` y actualización continua en cada unidad.
 - **Prioridad:** Media.
 - **Recomendación:** Actualizar `.env.example` y `README.md` después de implementar y verificar `U-4.3C`, y limpiar los textos obsoletos sobre fallback en `resource_manager.py` cuando corresponda.
+- **Estado tras U-4.3C (local, pendiente de publicación):** `README.md` y `.env.example` sincronizados en este cierre documental; textos históricos menores en `resource_manager.py` quedan como deuda menor fuera de este cambio.
 
 #### Hallazgo G-02 — Afirmaciones de rendimiento en documentación sin suite de benchmarks que las respalde
 - **Archivo y ubicación:** `README.md:39` (`~1,5 % CPU` avatar), `152` (`~4 % núcleo y ~190 MB RAM` Vosk), `197` (`~30-60 extra` tokens), `200-201` (`~700 MB RAM`, `~25 ms` embeddings), `250` (alcance de tests); `server/madeline_server.py:4333-4335` (`~170 + ~90` tokens); `server/services/hyprland.py:5` (`~25 ms` a `<0.5 ms`)
@@ -430,60 +535,73 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 
 ### H. Hallazgos fuera de `U-4.3C` propuestos por separado (no generan subunidades automáticas)
 
-Se proponen a consideración del usuario para decidir en qué etapa atenderlos, sin alterar el orden actual (`U-4.3C`):
-1. **Seguridad urgente de `/deck/accion` y política por defecto de `MADELINE_TOKEN` vacío** (Hallazgos `F-01` y `F-02`): aunque pertenecen conceptualmente a endurecimiento de Stage 8 / contratos previos, por su impacto directo en integridad/seguridad se recomienda confirmar si se corrigen en un parche acotado independiente o en Stage 8.
-2. **Drenaje de Ollama/memoria antes de `os.execv` en `reiniciar_servidor_madeline()`** (Hallazgo `C-02`): conviene contemplar al menos el cierre seguro si se invoca estando Ollama activo, o documentar su restricción hasta Stage 7.
+Se proponen a consideración del usuario para decidir su ubicación tras evaluar dependencias y alcance, sin alterar el orden actual (`U-4.3C`):
+1. **Auditoría específica y resolución de `F-01` y `F-02`** (operaciones destructivas sin confirmación en `/deck/accion` y política segura por defecto con `MADELINE_TOKEN` vacío/rutas exentas): no debe asumirse que pertenecen automáticamente a `U-4.3C`; **antes de iniciar `Stage 5`**, ambos deben estar resueltos o contar con una decisión explícita, documentada y justificada que autorice continuar.
+2. **Mecanismo general de reinicio y recuperación tras reinicios (`C-02`):** la reestructuración completa del supervisor y recuperación de trabajos permanece en `Stage 7`; dentro de `U-4.3C` solo se evaluará el drenaje mínimo necesario para proteger los recursos gestionados.
 
 ### I. Puntos que NO pudieron verificarse en esta auditoría
 
 1. **Roadmap histórico previo en el repositorio:** No existía un archivo de `MADELINE MASTER ROADMAP` previo en el workspace; las etapas históricas Stages 1–4 se verificaron contra los commits de `git log` y el documento de traspaso aportado por el usuario.
-2. **Validación E2E real con `systemd --user` + Ollama (`U-4.3B`):** En esta tarea de documentación y análisis no se ejecutaron llamadas reales a Groq ni inferencia real contra `ollama` + `systemd-run`.
-3. **Suite de Flutter (`mobile/`):** No se ejecutó `flutter test`; la app móvil y `mobile/linux/` se inspeccionaron únicamente de forma estática.
-4. **Integración en vivo con Hyprland, Quickshell (`avatar/shell.qml`), Noctalia (`noctalia/madeline-recados`) y `nvidia-smi`:** Inspeccionados estáticamente en código sin ejecución en sesión gráfica ni mediciones de latencia/consumo en vivo.
+2. **Validación E2E real con `systemd --user` + Ollama (`U-4.3B` / `U-4.3C`):** la validación E2E real con `systemd --user` + Ollama CPU-only + `nvidia-smi` ya se ejecutó y aprobó (`5/5 OK`) sobre la integración completa de `U-4.3C`. Siguen sin verificarse llamadas reales a la API de Groq ni la interacción en vivo con una app Android física.
+3. **Suite de Flutter (`mobile/`):** No se ejecutó `flutter test` (impedimento comprobado: `flutter` no está instalado en el entorno); la app móvil y `mobile/linux/` se inspeccionaron únicamente de forma estática.
+4. **Integración en vivo con Hyprland, Quickshell (`avatar/shell.qml`) y Noctalia (`noctalia/madeline-recados`):** Inspeccionados estáticamente en código sin ejecución en sesión gráfica ni mediciones de latencia/consumo en vivo (`nvidia-smi` sí fue verificado en la corrida E2E real de `U-4.3C`).
 
 ---
 
-## 6. Reglas de Gobernanza para Futuros Informes
+## 6. Gobernanza, Cierre de Unidades y Control de Alcance
 
-Todo informe de diseño, implementación, auditoría o cierre de unidad emitido en el proyecto **debe** incluir obligatoriamente el siguiente encabezado estructurado:
+### 6.1. Regla central
 
-### Ubicación en MADELINE MASTER ROADMAP
+> **Proponer libremente, advertir inmediatamente y ejecutar desviaciones solamente con autorización explícita.**
+
+Antigravity puede investigar, proponer y documentar mejoras de cualquier etapa sin restricciones, pero ninguna modificación de código, configuración, arquitectura o roadmap puede ejecutarse fuera del alcance autorizado.
+
+### 6.2. Criterios generales de cierre de unidades
+
+Una unidad del roadmap **solo puede declararse completada** cuando se cumplen las seis condiciones siguientes:
+1. Su alcance fue respetado.
+2. Sus criterios de aceptación fueron comprobados.
+3. Los tests pertinentes fueron ejecutados.
+4. Las limitaciones de validación fueron documentadas.
+5. No existen regresiones conocidas sin justificar.
+6. Se registraron commit y evidencia correspondiente cuando haya sido autorizado publicar.
+
+Debe diferenciarse expresamente entre estados distintos (**no tratarlos como equivalentes**):
+- **Implementación terminada:** cambios de código escritos conforme al alcance.
+- **Tests automatizados aprobados:** pruebas unitarias o de integración ejecutadas con resultado satisfactorio (indicando mocks/fakes empleados).
+- **Validación E2E real:** ejecución real contra dependencias/servicios reales cuando el entorno lo permite.
+- **Validación en hardware del usuario:** verificación en el equipo de destino (CachyOS, Hyprland, i5-7300HQ, GTX 1050 intacta, PipeWire, Android real).
+- **Publicación GitHub:** staging, commit y push ejecutados tras revisión del diff y autorización explícita.
+
+### 6.3. Formato obligatorio para futuros informes
+
+Todo informe de diseño, implementación, auditoría o cierre de unidad **debe** incluir este encabezado estructurado:
+
+#### Ubicación en MADELINE MASTER ROADMAP
 - **Stage y unidad exacta:** (ej. `Stage 4.3 — U-4.3C`)
-- **Objetivo:** (objetivo textual de la unidad según este roadmap)
-- **Estado real:** (`Pendiente` | `En diseño` | `En implementación` | `Auditado` | `Validado con mocks` | `Validado E2E real` | `Publicado`)
-- **Contribución al objetivo general:** (qué capacidad concreta habilita)
-- **Pendientes:** (lista explícita de lo que falta, incluyendo validaciones reales si solo hubo mocks)
+- **Objetivo:** (objetivo oficial de la unidad según este roadmap)
+- **Estado real:** (`Pendiente` | `En diseño` | `Implementación terminada` | `Tests automatizados aprobados` | `Validación E2E real` | `Validación en hardware del usuario` | `Publicación GitHub`)
+- **Contribución al objetivo general:** (capacidad concreta que habilita)
+- **Pendientes:** (criterios o validaciones aún no demostrados)
 - **Dependencias:** (unidades o requisitos previos necesarios)
 - **Siguiente unidad prevista:** (próxima unidad oficial del roadmap)
 
-**Reglas adicionales de reporte:**
-1. No inventar etapas ni subunidades.
-2. No cambiar objetivos ni ampliar alcance sin autorización explícita.
-3. No confundir pruebas unitarias con integración o validación E2E real.
-4. No marcar capacidades como completas sin evidencia funcional observada.
-5. Informar toda desviación antes de implementar.
-6. No hacer `git add`, `commit` ni `push` sin revisión del diff y autorización explícita.
+Además: no inventar etapas ni subunidades, no confundir pruebas con mocks con validación E2E real, y no marcar capacidades como completas sin evidencia funcional observada.
 
----
+### 6.4. Control de alcance y detección de desviaciones
 
-## 7. Regla Obligatoria: Control de Alcance y Cumplimiento del Roadmap
+Antes de modificar código, configuración, dependencias, arquitectura o el propio roadmap, Antigravity debe contrastar la solicitud con este documento y el estado real del repositorio.
 
-Antes de realizar cualquier modificación de código, configuración o arquitectura, Antigravity **debe contrastar** la solicitud recibida con el `MADELINE MASTER ROADMAP` y el estado real del repositorio.
-
-### 1. Detección de desviaciones
-Si una solicitud del usuario:
+Si una solicitud:
 - Se adelanta a una etapa o unidad que todavía no corresponde.
 - Omite pasos, dependencias o criterios de aceptación pendientes.
-- Intenta implementar capacidades pertenecientes a etapas posteriores.
+- Intenta implementar capacidades de etapas posteriores.
 - Mezcla varias unidades sin justificación técnica.
 - Amplía el alcance de la unidad actualmente autorizada.
 - Contradice decisiones arquitectónicas o principios establecidos.
-- Propone cerrar una etapa sin evidencia suficiente.
+- Propone cerrar una etapa o unidad sin evidencia suficiente.
 
-Antigravity debe **detenerse antes de realizar cambios** y comunicarlo inmediatamente.
-
-### 2. Informe obligatorio antes de continuar
-Debe indicar claramente:
+Antigravity debe **detenerse antes de modificar archivos** e informar:
 1. Qué parte de la solicitud se desvía del roadmap.
 2. En qué Stage y unidad estamos actualmente.
 3. Qué pasos o dependencias se estarían omitiendo.
@@ -491,27 +609,15 @@ Debe indicar claramente:
 5. Qué alternativa respeta el roadmap.
 6. Qué autorización o decisión necesita del usuario para continuar.
 
-### 3. No asumir autorización implícita
-- Una solicitud nueva no autoriza automáticamente a saltarse etapas, modificar el roadmap ni ampliar el alcance de una unidad.
-- Antigravity debe esperar confirmación explícita del usuario cuando la petición implique una desviación.
-- Si el usuario confirma conscientemente la desviación, documentarla y explicar su impacto en el roadmap antes de proceder.
+**Diferenciación de seguridad e integridad:** Los hallazgos críticos de seguridad o integridad deben informarse inmediatamente y recibir tratamiento prioritario, sin introducir cambios fuera del alcance autorizado sin aprobación explícita.
 
-### 4. Diferenciar desviaciones de tareas legítimas
-- No bloquear correcciones de errores, vulnerabilidades o problemas que afecten a etapas anteriores.
-- Si se descubre un problema fuera de la unidad actual:
-  - Informarlo.
-  - Evaluar su gravedad.
-  - Determinar si bloquea el trabajo actual.
-  - Proponer su resolución en la etapa correspondiente.
-- Los problemas críticos de seguridad o integridad deben comunicarse inmediatamente, aunque no pertenezcan a la unidad actual.
+### 6.5. Reglas estrictas de autorización
 
-### 5. Prioridad de esta regla
-Esta regla es obligatoria para:
-- Implementaciones.
-- Refactorizaciones.
-- Auditorías que propongan cambios.
-- Incorporación de dependencias.
-- Cambios arquitectónicos.
-- Actualizaciones del propio roadmap.
+- **Una autorización para investigar no autoriza implementar.**
+- **Una autorización para implementar no autoriza staging, commit ni push.**
+- **Una autorización para modificar documentación no autoriza automáticamente publicar esa documentación.**
+- **Commit y push (`git add`, `git commit`, `git push`) requieren siempre autorización explícita.**
+- **No asumir autorización implícita:** nunca interpretar entusiasmo, aprobación conceptual o frases ambiguas como autorización de ejecución o de desviación de alcance.
+- Si el usuario confirma explícita y conscientemente una desviación, debe documentarse su impacto en el roadmap antes de proceder.
 
 **El roadmap gobierna el orden del desarrollo. El usuario conserva la autoridad para aprobar excepciones, pero esas excepciones deben ser conscientes, explícitas y documentadas.**
