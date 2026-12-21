@@ -35,7 +35,7 @@ memoria._embedding = embedding_falso
 
 
 def vaciar_memoria():
-    with memoria._lock:
+    with memoria._operacion_memoria("limpieza de prueba"), memoria._lock:
         memoria._db().execute("DELETE FROM recuerdos")
         memoria._db().commit()
         memoria._cache = None

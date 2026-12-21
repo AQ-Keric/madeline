@@ -11,6 +11,13 @@ from typing import Any, Optional
 import groq
 import httpx
 
+try:
+    from core.runtime import ejecutar_en_hilo
+except ModuleNotFoundError as error:
+    if error.name != "core":
+        raise
+    from server.core.runtime import ejecutar_en_hilo
+
 from ..base import STTProvider, validar_parametros_transcripcion
 from ..exceptions import (
     STTConfigurationError,
@@ -64,9 +71,11 @@ class GroqSTTProvider(STTProvider):
         default_model: str = DEFAULT_MODEL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        usar_entorno: bool = True,
     ) -> None:
         self._client = client
         self._api_key = api_key
+        self._usar_entorno = usar_entorno
         self._default_model = default_model
         self._timeout = timeout
         self._max_retries = max_retries
@@ -84,7 +93,7 @@ class GroqSTTProvider(STTProvider):
         if self._client is not None:
             return self._client
 
-        api_key = self._api_key or os.getenv("GROQ_API_KEY")
+        api_key = self._api_key or (os.getenv("GROQ_API_KEY") if self._usar_entorno else None)
         if not api_key:
             raise STTConfigurationError(
                 "GROQ_API_KEY no está configurada ni provista al inicializar GroqSTTProvider.",
@@ -168,7 +177,8 @@ class GroqSTTProvider(STTProvider):
         )
 
         # 2. Resolución del modelo
-        modelo_a_usar = model or os.getenv("MADELINE_WHISPER_MODELO", self._default_model)
+        modelo_entorno = os.getenv("MADELINE_WHISPER_MODELO") if self._usar_entorno else None
+        modelo_a_usar = model or modelo_entorno or self._default_model
 
         # 3. Obtención del cliente
         client = self._get_client()
@@ -188,7 +198,7 @@ class GroqSTTProvider(STTProvider):
 
         # 5. Ejecución en worker thread con captura y mapeo de excepciones
         try:
-            raw_response = await asyncio.to_thread(_ejecutar)
+            raw_response = await ejecutar_en_hilo(_ejecutar)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

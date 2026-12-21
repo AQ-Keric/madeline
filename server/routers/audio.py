@@ -1,7 +1,6 @@
 """Endpoints de interacción principal por audio y texto con Madeline."""
 
 import asyncio
-import os
 import re
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from core.models import ChatRequest, ChatResponse, ComandoTexto
@@ -63,12 +62,12 @@ async def comando_audio_endpoint(
     try:
         contenido = await audio.read()
         filename = audio.filename or "audio.wav"
-        mensaje_usuario = await provider.transcribir(
+        mensaje_usuario = await server.ejecutar_trabajo_runtime(
+            "Groq", "transcripción", provider.transcribir,
             audio_bytes=contenido,
             filename=filename,
             language="es",
             prompt=server.PISTA_VOCABULARIO,
-            model=os.getenv("MADELINE_WHISPER_MODELO", "whisper-large-v3-turbo"),
         )
     except STTRateLimitError:
         return await server.responder_sin_cuota(origen)

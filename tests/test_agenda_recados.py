@@ -1,4 +1,6 @@
 """Recados y agenda: sin red y sin Google."""
+
+import aislamiento_escritorio  # noqa: F401
 import unittest
 from datetime import date, datetime
 from unittest import mock

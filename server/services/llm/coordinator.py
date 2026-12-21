@@ -16,6 +16,13 @@ import threading
 import time
 from typing import AsyncIterator, Callable, Iterator, Optional
 
+try:
+    from core.runtime import ejecutar_en_hilo
+except ModuleNotFoundError as error:
+    if error.name != "core":
+        raise
+    from server.core.runtime import ejecutar_en_hilo
+
 from .exceptions import LLMProviderError, LLMTimeoutError
 
 
@@ -47,6 +54,7 @@ class SlotTicket:
     adquirido: bool = False
     cancelado: bool = False
     cancelacion_solicitada: bool = False
+    fin_por_verificar: bool = False
 
 
 class OllamaCoordinator:
@@ -55,7 +63,7 @@ class OllamaCoordinator:
     Principios de diseño:
     - Usa threading.Lock anónimo + threading.Condition (nunca threading.RLock, que
       permite reentradas indebidas entre corutinas ejecutándose en el mismo hilo).
-    - Las corutinas esperan el slot mediante asyncio.to_thread sin bloquear el event loop.
+    - Las corutinas esperan el slot en un hilo registrado si hay runtime.
     - La prioridad conversacional hace que los embeddings cedan el paso cuando hay una
       solicitud conversacional activa o esperando.
     - El estado del endpoint (DISPONIBLE / DEGRADADO / NO_DISPONIBLE) está desacoplado
@@ -190,7 +198,7 @@ class OllamaCoordinator:
                     self._esperando_conversacion = max(0, self._esperando_conversacion - 1)
                     self._cond.notify_all()
 
-    def marcar_running(self, ticket: SlotTicket) -> None:
+    def marcar_running(self, ticket: SlotTicket, *, verificar_fin: bool = False) -> None:
         """Transiciona un ticket válido de ACQUIRED a RUNNING justo al iniciar I/O."""
         with self._lock:
             if self._titular_id != ticket.id or ticket.estado != EstadoTicket.ACQUIRED:
@@ -199,6 +207,7 @@ class OllamaCoordinator:
                     provider="ollama",
                 )
             ticket.estado = EstadoTicket.RUNNING
+            ticket.fin_por_verificar = verificar_fin
 
     def marcar_draining(self, ticket: SlotTicket) -> None:
         """Transiciona ACQUIRED o RUNNING -> DRAINING reteniendo titularidad durante limpieza."""
@@ -258,12 +267,54 @@ class OllamaCoordinator:
         with self._lock:
             if ticket.estado == EstadoTicket.RELEASED:
                 return False
-            if self._titular_id != ticket.id:
+            if self._titular_id != ticket.id or ticket.fin_por_verificar:
                 return False
             ticket.estado = EstadoTicket.RELEASED
             self._titular_id = None
             self._ticket_actual = None
             self._cond.notify_all()
+            return True
+
+    def confirmar_fin(self, ticket: Optional[SlotTicket] = None) -> bool:
+        """Suelta una inferencia confirmada; sin ticket, confirma una detención drenada."""
+        with self._lock:
+            actual = self._ticket_actual
+            if actual is None or not actual.fin_por_verificar:
+                return False
+            if ticket is not None:
+                if actual is not ticket:
+                    return False
+                # La respuesta terminó; conservar exclusividad hasta salir del contexto.
+                actual.fin_por_verificar = False
+                return True
+            if actual.estado != EstadoTicket.DRAINING:
+                return False
+            actual.fin_por_verificar = False
+            actual.estado = EstadoTicket.RELEASED
+            self._titular_id = None
+            self._ticket_actual = None
+            self._cond.notify_all()
+            return True
+
+    def tiene_inferencia_sin_verificar(self) -> bool:
+        with self._lock:
+            return self._ticket_actual is not None and self._ticket_actual.fin_por_verificar
+
+    def confirmar_detencion(self, titular_esperado, retirar_identidad) -> bool:
+        """Publica la detención antes de que otra admisión pueda tomar el slot."""
+        with self._lock:
+            actual = self._ticket_actual
+            if self._titular_id != titular_esperado:
+                return False
+            if actual is not None and actual.fin_por_verificar and actual.estado != EstadoTicket.DRAINING:
+                return False
+            retirar_identidad()
+            if actual is not None and actual.fin_por_verificar:
+                actual.fin_por_verificar = False
+                actual.estado = EstadoTicket.RELEASED
+                self._titular_id = None
+                self._ticket_actual = None
+                self._cond.notify_all()
             return True
 
     def _finalizar_contexto_conversacion(self, ticket: SlotTicket) -> None:
@@ -274,6 +325,9 @@ class OllamaCoordinator:
                 self._cond.notify_all()
                 return
             if self._titular_id == ticket.id and ticket.estado != EstadoTicket.RELEASED:
+                if ticket.fin_por_verificar:
+                    ticket.estado = EstadoTicket.DRAINING
+                    return
                 ticket.estado = EstadoTicket.RELEASED
                 self._titular_id = None
                 self._ticket_actual = None
@@ -295,7 +349,7 @@ class OllamaCoordinator:
 
         ticket = self._crear_ticket("conversacion")
         try:
-            adquirido = await asyncio.to_thread(self._adquirir_sync, ticket, timeout)
+            adquirido = await ejecutar_en_hilo(self._adquirir_sync, ticket, timeout)
             if not adquirido:
                 with self._lock:
                     if self._estado_endpoint != EstadoEndpoint.DISPONIBLE:
@@ -348,7 +402,7 @@ class OllamaCoordinator:
                 )
         ticket = self._crear_ticket("mantenimiento")
         try:
-            adquirido = await asyncio.to_thread(self._adquirir_sync, ticket, timeout)
+            adquirido = await ejecutar_en_hilo(self._adquirir_sync, ticket, timeout)
             if not adquirido:
                 raise LLMProviderError(
                     "Operación rechazada: existe una inferencia o consumidor activo en curso.",

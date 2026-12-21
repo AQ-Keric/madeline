@@ -236,7 +236,7 @@ class ResourceManager:
         if lector_sensores is None:
             def _lector_sensores_default() -> Dict[str, Any]:
                 try:
-                    from server.services.system import leer_sensores
+                    from .system import leer_sensores
                     return leer_sensores()
                 except ImportError:
                     return {}
@@ -247,7 +247,7 @@ class ResourceManager:
         if lector_ventana_activa is None:
             def _lector_ventana_default() -> Optional[Dict[str, Any]]:
                 try:
-                    from server.services.hyprland import obtener_ventana_activa
+                    from .hyprland import obtener_ventana_activa
                     return obtener_ventana_activa()
                 except ImportError:
                     return None
@@ -258,7 +258,7 @@ class ResourceManager:
         if lector_clientes is None:
             def _lector_clientes_default() -> List[Dict[str, Any]]:
                 try:
-                    from server.services.hyprland import obtener_clientes
+                    from .hyprland import obtener_clientes
                     return obtener_clientes()
                 except ImportError:
                     return []
@@ -498,10 +498,10 @@ class ResourceManager:
     # Evaluación de Admisión (Nuevas Operaciones)
     # ------------------------------------------------------------------
 
-    def evaluar_admision(self, forzar_refresco: bool = False) -> DecisionAdmision:
+    def evaluar_admision(self, forzar_refresco: bool = False, *, seleccion_explicita: bool = False) -> DecisionAdmision:
         """Evalúa de forma no invasiva si Madeline puede admitir una nueva inferencia local."""
         # 1. Bandera de habilitación de fallback local
-        if not self.es_fallback_habilitado():
+        if not seleccion_explicita and not self.es_fallback_habilitado():
             return DecisionAdmision(
                 admitida=False,
                 motivo=MotivoDecision.FALLBACK_DESHABILITADO,
@@ -617,7 +617,7 @@ class ResourceManager:
     # Evaluación de Continuidad (Operaciones en Curso)
     # ------------------------------------------------------------------
 
-    def evaluar_continuidad(self, forzar_refresco: bool = False) -> DecisionContinuidad:
+    def evaluar_continuidad(self, forzar_refresco: bool = False, *, seleccion_explicita: bool = False) -> DecisionContinuidad:
         """Evalúa si una inferencia local en curso debe continuar o cancelarse inmediatamente.
 
         NOTA DE DISEÑO: La evaluación de procesos en /proc utiliza una caché con TTL corto
@@ -625,7 +625,7 @@ class ResourceManager:
         de ventana activa y clientes Hyprland se evalúan en tiempo real en cada llamada.
         """
         # 1. Bandera de fallback deshabilitada durante la operación
-        if not self.es_fallback_habilitado():
+        if not seleccion_explicita and not self.es_fallback_habilitado():
             return DecisionContinuidad(
                 continuar=False,
                 motivo=MotivoDecision.FALLBACK_DESHABILITADO,

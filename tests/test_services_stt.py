@@ -16,6 +16,8 @@ Cubre:
 13. Inicialización perezosa sin llamadas a red ni clientes globales en importación.
 """
 
+import aislamiento_escritorio  # noqa: F401
+
 import asyncio
 import os
 import threading

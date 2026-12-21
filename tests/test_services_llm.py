@@ -13,6 +13,8 @@ Cubre:
 7. Mapeo exhaustivo de excepciones y preservación estricta de causalidad (__cause__).
 """
 
+import aislamiento_escritorio  # noqa: F401
+
 import asyncio
 import base64
 import os

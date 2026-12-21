@@ -12,6 +12,8 @@ Cubre:
 9. Filtro de seguridad: preguntas explicativas e hipótesis nunca ejecutan acciones.
 """
 
+import aislamiento_escritorio  # noqa: F401
+
 import os
 import sys
 import unittest
@@ -140,6 +142,9 @@ class TestRouterMovimientoVentanas(unittest.TestCase):
     def test_ejecucion_mover_ventana_destino_relativo(self):
         # Mover ventana a destino relativo con escritorio activo = 2
         with mock.patch.object(ms.hyprland, "obtener_escritorio_activo", return_value=2), \
+             mock.patch.object(ms.hyprland, "obtener_ventana_activa", return_value=None), \
+             mock.patch.object(ms.hyprland, "obtener_clientes",
+                               return_value=[{"class": "steam", "address": "0xAB"}]), \
              mock.patch.object(ms.hyprland, "enviar_comando_socket", return_value=True):
             res = ms.mover_ventana("steam", "siguiente")
             self.assertTrue(res.ok)

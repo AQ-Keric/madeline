@@ -1,5 +1,7 @@
 """Tests para el servicio de comunicación nativa con Hyprland vía UNIX Sockets."""
 
+import aislamiento_escritorio  # noqa: F401
+
 import json
 import os
 import sys

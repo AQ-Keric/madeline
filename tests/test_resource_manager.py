@@ -5,6 +5,8 @@ tolerancia a fallos, transparencia de telemetría GPU y ausencia de falsos posit
 web y herramientas de compatibilidad (Wine/Proton/Gamescope).
 """
 
+import aislamiento_escritorio  # noqa: F401
+
 from concurrent.futures import ThreadPoolExecutor
 import os
 import time
@@ -517,7 +519,12 @@ class TestResourceManager(unittest.TestCase):
         def lector_roto():
             raise OSError("Fallo en /proc/meminfo")
 
-        rm = ResourceManager(fallback_habilitado=True, lector_sensores=lector_roto)
+        rm = ResourceManager(
+            fallback_habilitado=True,
+            lector_sensores=lector_roto,
+            lector_ventana_activa=lambda: None,
+            lector_clientes=lambda: [],
+        )
         decision = rm.evaluar_admision()
 
         self.assertFalse(decision.admitida)
@@ -528,7 +535,12 @@ class TestResourceManager(unittest.TestCase):
         def lector_roto():
             raise RuntimeError("Fallo de bus I2C")
 
-        rm = ResourceManager(fallback_habilitado=True, lector_sensores=lector_roto)
+        rm = ResourceManager(
+            fallback_habilitado=True,
+            lector_sensores=lector_roto,
+            lector_ventana_activa=lambda: None,
+            lector_clientes=lambda: [],
+        )
         continuidad = rm.evaluar_continuidad()
 
         self.assertFalse(continuidad.continuar)

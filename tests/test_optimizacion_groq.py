@@ -10,6 +10,8 @@ Verificaciones obligatorias:
 7. Protección contra ejecución accidental de herramientas (Stage 1 y 2).
 8. Confirmación de que tool_choice no se envía cuando no existen herramientas.
 """
+
+import aislamiento_escritorio  # noqa: F401
 import asyncio
 import json
 import time
@@ -371,7 +373,12 @@ class TestHistorialConversacionalStage32(unittest.IsolatedAsyncioTestCase):
     async def test_accion_fallida_sobrescribe_inmediatamente_evidencia_exitosa(self):
         """Una acción con FAILURE debe sobrescribir una acción previa con SUCCESS."""
         # Acción 1 exitosa:
-        ms.ejecutar_comandos_locales([("volumen", {"accion": "fijar", "porcentaje": 50})], origen="pc")
+        exito = Resultado(ok=True, mensaje="Volumen simulado", estado=EstadoResultado.SUCCESS)
+        with mock.patch.object(ms, "ajustar_volumen", return_value=exito) as volumen:
+            ms.ejecutar_comandos_locales(
+                [("volumen", {"accion": "fijar", "porcentaje": 50})], origen="pc"
+            )
+        volumen.assert_called_once_with(accion="fijar", porcentaje=50)
         self.assertIsNotNone(ms.acciones_locales_recientes["pc"])
         self.assertTrue(ms.acciones_locales_recientes["pc"].resultado.ok)
 
@@ -1145,7 +1152,8 @@ class TestStage33ComportamientoConversacional(unittest.IsolatedAsyncioTestCase):
         memoria.guardar("Estoy aprendiendo Flutter", "dato")
         memoria.guardar("Keric preguntó: Usuario habló largo rato — Madeline respondió: Conversación extensa sobre Flutter y otros temas de desarrollo móvil", "conversacion")
 
-        candidatos = memoria._por_palabras_clave("Flutter")
+        with memoria._operacion_memoria("prueba búsqueda por palabras clave"), memoria._lock:
+            candidatos = memoria._por_palabras_clave("Flutter")
         self.assertTrue(len(candidatos) >= 1)
         self.assertTrue(all(c[2] == "dato" for c in candidatos))
 
@@ -1159,7 +1167,8 @@ class TestStage33ComportamientoConversacional(unittest.IsolatedAsyncioTestCase):
         memoria.guardar("Kotlin y Android", "dato")
         memoria.guardar("Keric preguntó: Charla Android — Madeline respondió: Kotlin y Android", "conversacion")
 
-        resultados = memoria._por_palabras_clave("Kotlin Android")
+        with memoria._operacion_memoria("prueba desempate por tipo"), memoria._lock:
+            resultados = memoria._por_palabras_clave("Kotlin Android")
         self.assertTrue(len(resultados) >= 2)
         self.assertEqual(resultados[0][2], "dato")
 

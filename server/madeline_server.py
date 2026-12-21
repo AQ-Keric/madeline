@@ -3,6 +3,7 @@ if __name__ == "__main__":
     sys.modules["madeline_server"] = sys.modules["__main__"]
 
 import asyncio
+import atexit
 import difflib
 import inspect
 import os
@@ -20,6 +21,7 @@ import urllib.parse
 import base64
 import unicodedata
 import uuid
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -31,6 +33,7 @@ from groq import Groq, RateLimitError, APITimeoutError
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from httpx import ReadError, SyncByteStream
 from pydantic import BaseModel
 from resultado import EstadoResultado, Resultado, normalizar_resultado
 
@@ -49,22 +52,8 @@ import teclado_control  # noqa: E402
 from services import hyprland  # noqa: E402
 from services import tts as _tts  # noqa: E402
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-if not GROQ_API_KEY:
-    raise RuntimeError("Falta GROQ_API_KEY en el archivo .env")
-
-TIMEOUT_GROQ = 20.0
-client = Groq(api_key=GROQ_API_KEY, timeout=TIMEOUT_GROQ, max_retries=1)
-
-# Modelo para lo que el router local no resuelve (preguntas libres,
-# comandos ambiguos). Los comandos simples NO llegan a Groq.
-MODEL = "openai/gpt-oss-120b"
-# llama-3.3-70b-versatile fue dado de baja por Groq (anunciado el 17
-# de junio de 2026). Este es el reemplazo que ellos mismos recomiendan
-# para casos con function calling — sigue soportando tools igual.
-
 from services.llm import (
+    LLMConfigurationError,
     LLMError,
     LLMMessage,
     LLMProvider,
@@ -76,51 +65,638 @@ from services.llm import (
     LLMToolCallRejectionError,
     LLMToolChoice,
     LLMToolDefinition,
-    GroqProvider,
+    OllamaProvider,
 )
+from services.llm.factory import crear_proveedor_llm, resolver_nombre_proveedor
+from services.llm.providers.groq import DEFAULT_TIMEOUT as TIMEOUT_GROQ
+from services.llm.providers.groq import DEFAULT_VISION_MODEL as MODEL_VISION
+from services.stt import STTProvider, GroqSTTProvider
+from services.stt.providers.groq import DEFAULT_MODEL as MODELO_STT
+from core.runtime import MadelineRuntime, PresupuestoCierre, ejecutar_en_hilo, ticket_hilo_recurso
 
-# Instancia canónica del proveedor LLM del núcleo
-llm_provider: LLMProvider = GroqProvider(
-    client=client,
-    default_model=MODEL,
-    timeout=TIMEOUT_GROQ,
-    max_retries=1,
-)
+
+_cierres_groq_pendientes = set()
+_streams_groq_pendientes = set()
+_lock_cierres_groq = threading.Lock()
+
+
+def _reintentar_cierres_groq():
+    with _lock_cierres_groq:
+        pendientes = tuple(_cierres_groq_pendientes)
+        streams = tuple(_streams_groq_pendientes)
+    errores = []
+    for propietario in streams:
+        try:
+            propietario.reintentar_streams()
+        except Exception as exc:
+            errores.append(exc)
+    for propietario in pendientes:
+        try:
+            propietario.descartar()
+        except Exception as exc:
+            errores.append(exc)
+    if errores:
+        raise ExceptionGroup("Cierres físicos de Groq pendientes", errores)
+
+
+class StreamGroq(SyncByteStream):
+    """Préstamo ligado al cierre físico, incluso si HTTPX oculta la respuesta."""
+
+    def __init__(self, stream, propietario, terminar):
+        self._stream = stream
+        self._propietario = propietario
+        self._terminar = terminar
+        self._lock = threading.Lock()
+        self._estado = "abierto"
+        self._lector = False
+
+    def __iter__(self):
+        with self._lock:
+            if self._estado != "abierto":
+                raise RuntimeError("El stream Groq ya no admite lecturas.")
+            if self._lector:
+                raise RuntimeError("El stream Groq ya tiene un lector activo.")
+            self._lector = True
+
+        iterador = None
+        fin = object()
+        try:
+            iterador = iter(self._stream)
+            while True:
+                with self._lock:
+                    if self._estado != "abierto":
+                        raise ReadError("Lectura del stream Groq interrumpida por el cierre.")
+                bloque = next(iterador, fin)
+                with self._lock:
+                    # Un cierre durante next() interrumpe incluso si el
+                    # iterador subyacente acaba de comunicar EOF.
+                    if self._estado != "abierto":
+                        raise ReadError("Lectura del stream Groq interrumpida por el cierre.")
+                if bloque is fin:
+                    return
+                yield bloque
+        finally:
+            try:
+                cerrar_iterador = getattr(iterador, "close", None)
+                if iterador is not self._stream and cerrar_iterador is not None:
+                    cerrar_iterador()
+            finally:
+                with self._lock:
+                    self._lector = False
+                    cerrar = self._estado == "drenando"
+                    if cerrar:
+                        self._estado = "cerrando"
+                if cerrar:
+                    self._cerrar_fisicamente()
+
+    def conservar_si_abierto(self):
+        with self._lock:
+            if self._estado != "cerrado":
+                self._propietario._registrar_stream_fallido(self)
+
+    def close(self):
+        with self._lock:
+            if self._estado in ("cerrado", "drenando", "cerrando"):
+                return
+            if self._lector:
+                # El lector termina el cierre al abandonar la iteración. Así
+                # un callback del propio lector puede pedir close sin esperarse.
+                self._estado = "drenando"
+                return
+            self._estado = "cerrando"
+        self._cerrar_fisicamente()
+
+    def _cerrar_fisicamente(self):
+        try:
+            self._stream.close()
+        except BaseException:
+            with self._lock:
+                self._estado = "fallido"
+                self._propietario._registrar_stream_fallido(self)
+            raise
+        with self._lock:
+            self._estado = "cerrado"
+        self._terminar()
+        self._propietario._retirar_stream_fallido(self)
+
+
+class PrestamosGroq:
+    """Mantiene vivo el cliente durante las peticiones y sus respuestas abiertas."""
+
+    def __init__(self, cliente):
+        self._lock = threading.Lock()
+        self._activos = 0
+        self._sellado = False
+        self._transfiriendo = False
+        self._runtime = None
+        self._peticion = threading.local()
+        self._estado_cierre = "pendiente"
+        self._streams_fallidos = set()
+        # Groq 1.6.0: copy/with_options reutiliza _client salvo que se indique
+        # otro HTTPX y SyncAPIClient.close delega en ese mismo transporte.
+        # Solo el propietario conserva el cierre real del HTTPX compartido.
+        transporte = cliente._client
+        self._transporte = transporte
+        send = transporte.send
+        cerrar_transporte = transporte.close
+        # HTTPX 0.28.1 marca CLOSED antes de cerrar _transport y _mounts.
+        # Registramos cada cierre físico para poder reintentar solo los fallidos,
+        # incluso cuando Client.close() ya no vuelve a invocarlos.
+        fisicos = (transporte._transport, *transporte._mounts.values())
+        cierres_fisicos = {}
+
+        def vigilar(fisico):
+            cerrar = fisico.close
+            manejar = fisico.handle_request
+            lock_fisico = threading.Lock()
+            completo = en_curso = False
+
+            def cerrar_una_vez():
+                nonlocal completo, en_curso
+                with lock_fisico:
+                    if completo:
+                        return
+                    if en_curso:
+                        raise RuntimeError("Cierre físico de Groq en curso.")
+                    en_curso = True
+                try:
+                    cerrar()
+                except BaseException:
+                    with lock_fisico:
+                        en_curso = False
+                    raise
+                with lock_fisico:
+                    completo, en_curso = True, False
+
+            fisico.close = cerrar_una_vez
+            cierres_fisicos[fisico] = cerrar_una_vez
+
+            def manejar_con_prestamo(peticion):
+                respuesta = manejar(peticion)
+                terminar, _ = self._prestar()
+                stream = StreamGroq(respuesta.stream, self, terminar)
+                respuesta.stream = stream
+                # HTTPX 0.28.1 envuelve este stream en BoundSyncStream tras
+                # handle_request. Los hooks y la lectura ocurren más tarde.
+                respuesta.extensions["madeline_stream_prestado"] = True
+                streams = getattr(self._peticion, "streams", None)
+                if streams is not None:
+                    streams.append(stream)
+                if respuesta.is_closed:
+                    # Un transporte simulado puede devolver un cuerpo ya leído.
+                    # La marca de HTTPX por sí sola no confirma el cierre físico.
+                    stream.close()
+                return respuesta
+
+            fisico.handle_request = manejar_con_prestamo
+
+        for fisico in fisicos:
+            if fisico is not None and fisico not in cierres_fisicos:
+                vigilar(fisico)
+
+        def proteger_sdk(sdk):
+            request = sdk.request
+            copy = sdk.copy
+
+            def solicitar(*args, **kwargs):
+                terminar, ticket = self._prestar()
+                previo = getattr(self._peticion, "ticket", None)
+                self._peticion.ticket = ticket
+                try:
+                    return request(*args, **kwargs)
+                finally:
+                    self._peticion.ticket = previo
+                    terminar()
+
+            def copiar(*args, **kwargs):
+                derivado = copy(*args, **kwargs)
+                if derivado._client is transporte:
+                    proteger_sdk(derivado)
+                return derivado
+
+            sdk.request = solicitar
+            sdk.copy = sdk.with_options = copiar
+
+        def enviar(*args, **kwargs):
+            terminar, ticket = self._prestar()
+            ticket_previo = getattr(self._peticion, "ticket", None)
+            self._peticion.ticket = ticket
+            previo = getattr(self._peticion, "streams", None)
+            streams = []
+            self._peticion.streams = streams
+            try:
+                respuesta = send(*args, **kwargs)
+                if not respuesta.is_closed and not respuesta.extensions.get("madeline_stream_prestado"):
+                    cerrar_respuesta = respuesta.close
+                    lock_cierre = threading.Lock()
+                    estado_cierre = "pendiente"
+
+                    def cerrar():
+                        nonlocal estado_cierre
+                        with lock_cierre:
+                            if estado_cierre == "fallido":
+                                raise RuntimeError("El cierre de la respuesta Groq quedó sin verificar.")
+                            if estado_cierre != "pendiente":
+                                return
+                            estado_cierre = "en curso"
+                        try:
+                            cerrar_respuesta()
+                        except BaseException:
+                            with lock_cierre:
+                                estado_cierre = "fallido"
+                            # HTTPX marca is_closed antes de cerrar el stream.
+                            # Un segundo close no puede acreditar la liberación.
+                            raise
+                        with lock_cierre:
+                            estado_cierre = "completo"
+                        terminar()
+
+                    respuesta.close = cerrar
+                    return respuesta
+            except BaseException:
+                for stream in streams:
+                    stream.conservar_si_abierto()
+                terminar()
+                raise
+            finally:
+                self._peticion.streams = previo
+                self._peticion.ticket = ticket_previo
+            terminar()
+            return respuesta
+
+        def cerrar_cliente(*, descartar_transferencia=False):
+            with self._lock:
+                if self._transfiriendo and not descartar_transferencia:
+                    raise RuntimeError("No se puede cerrar Groq durante la transferencia.")
+                if self._activos:
+                    raise RuntimeError("Groq todavía tiene préstamos activos.")
+                if self._estado_cierre == "completo":
+                    return
+                if self._estado_cierre == "en curso":
+                    raise RuntimeError(f"Cierre del transporte Groq: {self._estado_cierre}.")
+                self._estado_cierre = "en curso"
+                self._sellado = True
+                self._transfiriendo = False
+            try:
+                if not transporte.is_closed:
+                    cerrar_transporte()
+                for cerrar in cierres_fisicos.values():
+                    cerrar()
+            except BaseException:
+                with self._lock:
+                    with _lock_cierres_groq:
+                        _cierres_groq_pendientes.add(self)
+                    self._estado_cierre = "fallido"
+                raise
+            with self._lock:
+                with _lock_cierres_groq:
+                    _cierres_groq_pendientes.discard(self)
+                self._estado_cierre = "completo"
+
+        def cerrar_desde_derivado():
+            # Las vistas del SDK comparten transporte y no son propietarias.
+            return None
+
+        proteger_sdk(cliente)
+        transporte.send = enviar
+        transporte.close = cerrar_desde_derivado
+        cliente.close = cerrar_cliente
+        self.descartar = lambda: cerrar_cliente(descartar_transferencia=True)
+
+    def _registrar_stream_fallido(self, stream):
+        with self._lock, _lock_cierres_groq:
+            self._streams_fallidos.add(stream)
+            _streams_groq_pendientes.add(self)
+
+    def _retirar_stream_fallido(self, stream):
+        with self._lock, _lock_cierres_groq:
+            self._streams_fallidos.discard(stream)
+            if not self._streams_fallidos:
+                _streams_groq_pendientes.discard(self)
+
+    def reintentar_streams(self):
+        with self._lock:
+            streams = tuple(self._streams_fallidos)
+        errores = []
+        for stream in streams:
+            try:
+                stream.close()
+            except Exception as exc:
+                errores.append(exc)
+        if errores:
+            raise ExceptionGroup("Streams Groq sin cierre físico", errores)
+
+    def _prestar(self):
+        with self._lock:
+            if self._sellado:
+                raise RuntimeError("Groq no admite préstamos durante la transferencia o tras el cierre.")
+            runtime = self._runtime
+            ticket = None
+            if runtime is not None:
+                padre = getattr(self._peticion, "ticket", None) or ticket_hilo_recurso(runtime, "Groq")
+                ticket = runtime.admitir("Groq", "préstamo del cliente", padre=padre)
+            self._activos += 1
+        finalizado = False
+
+        def terminar():
+            nonlocal finalizado
+            with self._lock:
+                if finalizado:
+                    return
+                finalizado = True
+                self._activos -= 1
+            if ticket is not None:
+                runtime.finalizar(ticket)
+
+        return terminar, ticket
+
+    def sellar_transferencia(self, *, necesaria=True):
+        with self._lock:
+            if self._activos:
+                if not necesaria:
+                    return False
+                raise RuntimeError("No se puede transferir Groq mientras tiene préstamos activos.")
+            if self._estado_cierre in ("en curso", "fallido"):
+                if not necesaria:
+                    return False
+                raise RuntimeError(f"Cierre del transporte Groq: {self._estado_cierre}.")
+            if self._transporte.is_closed:
+                return False
+            self._sellado = self._transfiriendo = True
+            return True
+
+    def revertir_transferencia(self):
+        with self._lock:
+            if self._transfiriendo:
+                self._transfiriendo = False
+                self._sellado = self._transporte.is_closed
+
+    def vincular(self, runtime, publicar, *, confirmado=None):
+        with self._lock:
+            if self._estado_cierre != "pendiente" or self._transporte.is_closed:
+                raise RuntimeError("No se puede adoptar un transporte Groq cerrado.")
+            try:
+                publicar()
+            except BaseException:
+                if confirmado is not None and confirmado():
+                    self._runtime = runtime
+                    self._sellado = self._transfiriendo = False
+                raise
+            self._runtime = runtime
+            self._sellado = self._transfiriendo = False
+
+
+@dataclass
+class ProveedoresMadeline:
+    conversacion: LLMProvider
+    vision: LLMProvider
+    stt: STTProvider
+    cliente_groq: Optional[Groq]
+
+
+@dataclass(frozen=True)
+class ConfiguracionProveedores:
+    nombre: str
+    clave: str
+    modelo_stt: str
+
+    @classmethod
+    def desde_entorno(cls):
+        return cls(
+            resolver_nombre_proveedor(),
+            os.getenv("GROQ_API_KEY", "").strip(),
+            os.getenv("MADELINE_WHISPER_MODELO", MODELO_STT),
+        )
+
+
+def _crear_proveedores(*, configuracion, cliente_compat=None):
+    nombre, clave = configuracion.nombre, configuracion.clave
+    cliente = cliente_compat
+    if cliente is None and clave:
+        cliente = Groq(api_key=clave, timeout=TIMEOUT_GROQ, max_retries=1)
+        try:
+            cliente._prestamos_madeline = PrestamosGroq(cliente)
+        except BaseException:
+            cliente.close()
+            raise
+    try:
+        conversacion = crear_proveedor_llm(
+            nombre, groq_client=cliente, groq_usar_entorno=False, register_atexit=False
+        )
+        vision = conversacion if nombre == "groq" else crear_proveedor_llm(
+            "groq", groq_client=cliente, groq_usar_entorno=False
+        )
+        stt = GroqSTTProvider(
+            client=cliente,
+            default_model=configuracion.modelo_stt,
+            timeout=TIMEOUT_GROQ,
+            max_retries=1,
+            usar_entorno=False,
+        )
+        return ProveedoresMadeline(conversacion, vision, stt, cliente)
+    except BaseException:
+        if cliente is not None and cliente is not cliente_compat:
+            cliente._prestamos_madeline.descartar()
+        raise
+
+
+_llm_inyectado = None
+_stt_inyectado = None
+_proveedores_compatibles = None
+
+
+class _BloqueoPublicacion:
+    """Exclusión de proceso con espera del lifespan cancelable entre loops."""
+
+    def __init__(self):
+        self._lock_espera = threading.Condition(threading.Lock())
+        self._propietario = None
+        self._esperando = set()
+
+    def _tomar(self, identidad):
+        if self._propietario is not None:
+            return False
+        self._propietario = identidad
+        return True
+
+    @contextmanager
+    def intentar(self):
+        identidad = object()
+        try:
+            with self._lock_espera:
+                adquirido = self._tomar(identidad)
+            yield adquirido
+        finally:
+            self._liberar(identidad)
+
+    def __enter__(self):
+        identidad = object()
+        try:
+            with self._lock_espera:
+                while not self._tomar(identidad):
+                    self._lock_espera.wait()
+                return self
+        except BaseException:
+            self._liberar(identidad)
+            raise
+
+    def _liberar(self, identidad):
+        with self._lock_espera:
+            if identidad is None or self._propietario is not identidad:
+                return
+            self._propietario = None
+            self._lock_espera.notify_all()
+            esperando = tuple(self._esperando)
+            # Una notificación cede el registro. Quien vuelva a encontrar
+            # el mutex ocupado se registra de nuevo bajo el mismo bloqueo.
+            self._esperando.clear()
+        primer_error = None
+        for futuro in esperando:
+            try:
+                futuro.get_loop().call_soon_threadsafe(self._despertar, futuro)
+            except RuntimeError as exc:
+                if not futuro.get_loop().is_closed() and primer_error is None:
+                    primer_error = exc
+            except BaseException as exc:
+                if primer_error is None:
+                    primer_error = exc
+        if primer_error is not None:
+            raise primer_error
+
+    def __exit__(self, *_):
+        self._liberar(self._propietario)
+
+    @staticmethod
+    def _despertar(futuro):
+        if not futuro.done():
+            futuro.set_result(None)
+
+    async def __aenter__(self):
+        loop = asyncio.get_running_loop()
+        identidad = object()
+        futuro = None
+        try:
+            while True:
+                with self._lock_espera:
+                    if self._tomar(identidad):
+                        return self
+                    futuro = loop.create_future()
+                    self._esperando.add(futuro)
+                await futuro
+                with self._lock_espera:
+                    self._esperando.discard(futuro)
+        except BaseException:
+            with self._lock_espera:
+                self._esperando.discard(futuro)
+            self._liberar(identidad)
+            raise
+
+    async def __aexit__(self, *exc):
+        self.__exit__(*exc)
+
+
+_lock_proveedores = _BloqueoPublicacion()
+
+
+@atexit.register
+def _cerrar_fachada_compatible():
+    global _proveedores_compatibles
+    _reintentar_cierres_groq()
+    with _lock_proveedores:
+        anterior = _proveedores_compatibles
+        if anterior is not None and anterior.cliente_groq is not None:
+            anterior.cliente_groq._prestamos_madeline.sellar_transferencia()
+        _proveedores_compatibles = None
+    if anterior is not None and anterior.cliente_groq is not None:
+        anterior.cliente_groq._prestamos_madeline.descartar()
+
+
+def _runtime_activo():
+    runtime = getattr(app.state, "runtime", None)
+    return runtime if runtime is memoria.runtime_actual() else None
+
+
+def _resolver_proveedores_bajo_bloqueo():
+    global _proveedores_compatibles
+    runtime = _runtime_activo()
+    if runtime is not None:
+        return runtime.proveedores
+    configuracion = ConfiguracionProveedores.desde_entorno()
+    if configuracion.nombre == "ollama":
+        raise LLMConfigurationError(
+            "Ollama requiere que el servidor haya iniciado su ciclo de vida.", provider="ollama"
+        )
+    if _proveedores_compatibles is not None:
+        cliente = _proveedores_compatibles.cliente_groq
+        if cliente is not None and cliente.is_closed():
+            cliente._prestamos_madeline.descartar()
+            _proveedores_compatibles = None
+    if _proveedores_compatibles is None:
+        _proveedores_compatibles = _crear_proveedores(configuracion=configuracion)
+    return _proveedores_compatibles
+
+
+def _proveedores():
+    with _lock_proveedores:
+        return _resolver_proveedores_bajo_bloqueo()
+
+
+async def _proveedores_async():
+    async with _lock_proveedores:
+        return _resolver_proveedores_bajo_bloqueo()
+
+
+def _exigir_cliente_groq(proveedores):
+    cliente = proveedores.cliente_groq
+    if cliente is None:
+        raise LLMConfigurationError("Falta GROQ_API_KEY para usar Groq.", provider="groq")
+    return cliente
+
+
+def _cliente_groq():
+    return _exigir_cliente_groq(_proveedores())
 
 
 def obtener_llm_provider() -> LLMProvider:
-    """Obtiene la instancia configurada del proveedor LLM para el núcleo."""
-    global llm_provider
-    return llm_provider
+    return _llm_inyectado if _llm_inyectado is not None else _proveedores().conversacion
+
+
+async def obtener_llm_provider_async() -> LLMProvider:
+    return _llm_inyectado if _llm_inyectado is not None else (await _proveedores_async()).conversacion
 
 
 def fijar_llm_provider(proveedor: LLMProvider) -> None:
-    """Permite inyectar un proveedor LLM alternativo o simulado (ej. pruebas agnósticas)."""
-    global llm_provider
-    llm_provider = proveedor
+    global _llm_inyectado
+    _llm_inyectado = None if proveedor is _proveedores().conversacion else proveedor
 
 
-from services.stt import STTProvider, GroqSTTProvider
+def obtener_vision_provider() -> LLMProvider:
+    if _runtime_activo() is None and _llm_inyectado is not None:
+        return _llm_inyectado
+    return _proveedores().vision
 
-# Instancia canónica del proveedor STT para transcripción de audio
-stt_provider: STTProvider = GroqSTTProvider(
-    client=client,
-    default_model=os.getenv("MADELINE_WHISPER_MODELO", "whisper-large-v3-turbo"),
-    timeout=TIMEOUT_GROQ,
-    max_retries=1,
-)
+
+async def obtener_vision_provider_async() -> LLMProvider:
+    if _runtime_activo() is None and _llm_inyectado is not None:
+        return _llm_inyectado
+    return (await _proveedores_async()).vision
 
 
 def obtener_stt_provider() -> STTProvider:
-    """Obtiene la instancia configurada del proveedor STT."""
-    global stt_provider
-    return stt_provider
+    return _stt_inyectado if _stt_inyectado is not None else _proveedores().stt
 
 
 def fijar_stt_provider(proveedor: STTProvider) -> None:
-    """Permite inyectar un proveedor STT alternativo o simulado (ej. pruebas)."""
-    global stt_provider
-    stt_provider = proveedor
+    global _stt_inyectado
+    _stt_inyectado = None if proveedor is _proveedores().stt else proveedor
+
+
+async def ejecutar_trabajo_runtime(recurso, nombre, funcion, *args, **kwargs):
+    runtime = _runtime_activo()
+    if runtime is None:
+        return await funcion(*args, **kwargs)
+    return await runtime.ejecutar(recurso, nombre, funcion, *args, **kwargs)
+
 
 from core.models import (
     TurnoConversacion,
@@ -144,7 +720,249 @@ from core.state import (
     memoria_contexto,
 )
 
-app = FastAPI(title="Madeline API", description="API para la asistente Madeline optimizada con Groq")
+def _iniciar_runtime(aplicacion, *, registrar=None):
+    global _proveedores_compatibles
+    if getattr(aplicacion.state, "runtime", None) is not None:
+        raise RuntimeError("Ya existe un runtime de Madeline para esta aplicación.")
+    # El lifespan mantiene _lock_proveedores hasta publicar el runtime.
+    # Memoria vincula SQLite con su registro de consumidores a nivel de proceso.
+    if memoria.runtime_actual() is not None:
+        raise RuntimeError("Otro runtime de Madeline ya posee la conexión SQLite compartida.")
+    presupuesto = PresupuestoCierre.desde_entorno()
+    configuracion = ConfiguracionProveedores.desde_entorno()
+    if configuracion.nombre == "groq" and not configuracion.clave:
+        raise LLMConfigurationError("Falta GROQ_API_KEY para conversación Groq.", provider="groq")
+
+    if configuracion.nombre == "groq":
+        _reintentar_cierres_groq()
+    compatibles = _proveedores_compatibles
+    anterior = compatibles.cliente_groq if compatibles is not None else None
+    gestionar_anterior = configuracion.nombre == "groq" or (
+        anterior is not None and configuracion.clave
+        and anterior.api_key == configuracion.clave and not anterior.is_closed()
+    )
+    if not gestionar_anterior:
+        anterior = None
+    prestamos = anterior._prestamos_madeline if anterior is not None else None
+    sellado = prestamos is not None and prestamos.sellar_transferencia(
+        necesaria=configuracion.nombre == "groq"
+    )
+    if configuracion.nombre == "ollama" and not sellado:
+        gestionar_anterior = False
+        anterior = None
+    adoptar = anterior if sellado and anterior.api_key == configuracion.clave else None
+    proveedores = runtime = None
+    try:
+        proveedores = _crear_proveedores(configuracion=configuracion, cliente_compat=adoptar)
+        runtime = _construir_runtime(presupuesto, proveedores)
+        if registrar is not None:
+            registrar(runtime)
+
+        def publicar():
+            if anterior is not None and anterior is not proveedores.cliente_groq:
+                prestamos.descartar()
+            aplicacion.state.runtime = runtime
+            # Hasta la confirmación, memoria conserva el registro anterior.
+            memoria.vincular_runtime(runtime)
+
+        if proveedores.cliente_groq is None:
+            publicar()
+        else:
+            proveedores.cliente_groq._prestamos_madeline.vincular(
+                runtime, publicar, confirmado=lambda: memoria.runtime_actual() is runtime
+            )
+        if gestionar_anterior:
+            _proveedores_compatibles = None
+        return runtime
+    except BaseException as error:
+        confirmado = runtime is not None and memoria.runtime_actual() is runtime
+        if confirmado:
+            # El lifespan debe drenar este dueño antes de retirar referencias.
+            if gestionar_anterior:
+                _proveedores_compatibles = None
+        else:
+            try:
+                if runtime is not None and getattr(aplicacion.state, "runtime", None) is runtime:
+                    del aplicacion.state.runtime
+            except BaseException as secundario:
+                error.add_note(f"Error al retirar la publicación provisional: {secundario!r}")
+            try:
+                if proveedores is not None:
+                    nuevo = proveedores.cliente_groq
+                    if nuevo is not None and nuevo is not anterior:
+                        nuevo._prestamos_madeline.descartar()
+            except BaseException as secundario:
+                error.add_note(f"Error al cerrar los proveedores provisionales: {secundario!r}")
+        if sellado and not confirmado:
+            try:
+                prestamos.revertir_transferencia()
+            except BaseException as secundario:
+                error.add_note(f"Error al revertir la transferencia del proveedor: {secundario!r}")
+        raise
+
+
+def _construir_runtime(presupuesto, proveedores):
+    local = proveedores.conversacion if isinstance(proveedores.conversacion, OllamaProvider) else None
+
+    async def cerrar_sqlite(_plazo):
+        await asyncio.to_thread(memoria.cerrar)
+        return True
+
+    recursos = {"SQLite": cerrar_sqlite}
+    if proveedores.cliente_groq is not None:
+        async def cerrar_groq(_plazo):
+            await asyncio.to_thread(proveedores.cliente_groq.close)
+            return True
+        recursos["Groq"] = cerrar_groq
+    if local is not None:
+        async def cerrar_transporte_ollama(plazo):
+            # La unidad y el transporte comparten los consumidores de inferencia.
+            return await local.cerrar_transporte()
+        recursos["ollama_transporte"] = cerrar_transporte_ollama
+
+    async def revalidar_ollama(plazo):
+        verificado = await asyncio.to_thread(local.server_manager.revalidar_limpieza_tras_detencion, plazo=plazo)
+        return verificado and not local.coordinator.tiene_consumidor_activo()
+
+    runtime = MadelineRuntime(
+        presupuesto,
+        detener_ollama=local.detener_gestionado if local is not None else None,
+        revalidar_ollama=revalidar_ollama if local is not None else None,
+        detalle_ollama=(lambda: local.coordinator.motivo_estado) if local is not None else None,
+        cerrar_recursos=recursos,
+    )
+    runtime.proveedores = proveedores
+
+    return runtime
+
+
+def _retirar_runtime_lifespan(aplicacion, runtime):
+    with _lock_proveedores:
+        _retirar_publicaciones(aplicacion, runtime)
+
+
+def _retirar_publicaciones(aplicacion, runtime):
+    memoria.retirar_runtime(runtime)
+    if getattr(aplicacion.state, "runtime", None) is runtime:
+        del aplicacion.state.runtime
+
+
+async def _retirar_publicaciones_async(aplicacion, runtime):
+    async with _lock_proveedores:
+        _retirar_publicaciones(aplicacion, runtime)
+
+
+async def _registrar_retiro_lifespan(aplicacion, runtime, resultado):
+    if resultado.completo:
+        await _retirar_publicaciones_async(aplicacion, runtime)
+    elif runtime._limpieza_tardia is not None:
+        def retirar_si_verificada(tarea):
+            if not tarea.cancelled() and tarea.exception() is None and tarea.result():
+                with _lock_proveedores.intentar() as adquirido:
+                    if adquirido:
+                        _retirar_publicaciones(aplicacion, runtime)
+                    elif runtime._retiro_lifespan is None:
+                        def observar_retiro(tarea_retiro):
+                            if not tarea_retiro.cancelled() and tarea_retiro.exception() is not None:
+                                import logging
+                                logging.getLogger(__name__).error(
+                                    "Error al retirar publicaciones tras limpieza tardía.",
+                                    exc_info=tarea_retiro.exception(),
+                                )
+
+                        runtime._retiro_lifespan = asyncio.create_task(
+                            _retirar_publicaciones_async(aplicacion, runtime)
+                        )
+                        runtime._retiro_lifespan.add_done_callback(observar_retiro)
+
+        runtime._limpieza_tardia.add_done_callback(retirar_si_verificada)
+
+
+async def _finalizar_runtime_lifespan(aplicacion, runtime, contexto):
+    resultado = None
+    try:
+        resultado = await runtime.cerrar_runtime(apagado_servidor=True)
+        return resultado
+    finally:
+        try:
+            contexto.close()
+        finally:
+            if resultado is not None:
+                await _registrar_retiro_lifespan(aplicacion, runtime, resultado)
+
+
+async def _esperar_finalizacion_lifespan(tarea):
+    cancelacion = None
+    try:
+        while True:
+            try:
+                return await asyncio.shield(tarea)
+            except asyncio.CancelledError as exc:
+                if tarea.cancelled():
+                    raise
+                cancelacion = exc
+    finally:
+        if cancelacion is not None:
+            raise cancelacion
+
+
+async def _supervisar_runtime_lifespan(aplicacion, runtime, contexto, salida):
+    await asyncio.wait((salida,))
+    if memoria.runtime_actual() is runtime:
+        return await _finalizar_runtime_lifespan(aplicacion, runtime, contexto)
+    return None
+
+
+@asynccontextmanager
+async def lifespan(aplicacion):
+    with ExitStack() as contexto, ExitStack() as respaldo:
+        salida = asyncio.get_running_loop().create_future()
+        respaldo.callback(salida.cancel)
+        finalizacion = None
+        error_previo = None
+
+        def registrar(candidato):
+            nonlocal finalizacion
+            # El supervisor y el aviso de salida existen antes de publicar SQLite.
+            finalizacion = asyncio.create_task(
+                _supervisar_runtime_lifespan(aplicacion, candidato, contexto, salida)
+            )
+
+        try:
+            async with _lock_proveedores:
+                runtime = _iniciar_runtime(aplicacion, registrar=registrar)
+            contexto.enter_context(runtime.observar_senales_del_servidor())
+            if __name__ == "__main__":
+                memoria.iniciar_relleno_existente()
+            yield
+        except BaseException as exc:
+            error_previo = exc
+            raise
+        finally:
+            if finalizacion is not None:
+                error_activacion = None
+                while not salida.done():
+                    try:
+                        salida.cancel()
+                    except BaseException as exc:
+                        if error_activacion is None:
+                            error_activacion = exc
+                        if error_previo is not None:
+                            error_previo.add_note(f"Error al avisar al supervisor de Madeline: {exc!r}")
+                try:
+                    resultado = await _esperar_finalizacion_lifespan(finalizacion)
+                    if resultado is not None and not resultado.completo:
+                        raise RuntimeError(f"Cierre {resultado.intento} incompleto (INCOMPLETO): {', '.join(resultado.pendientes)}")
+                except BaseException as exc:
+                    principal = error_previo if error_previo is not None else error_activacion
+                    if principal is None:
+                        raise
+                    principal.add_note(f"Error al finalizar el lifespan de Madeline: {exc}")
+                if error_previo is None and error_activacion is not None:
+                    raise error_activacion
+
+
+app = FastAPI(title="Madeline API", description="API de la asistente Madeline", lifespan=lifespan)
 
 # Carpeta dedicada SOLO para audios que Madeline genera para el teléfono.
 # Antes esto montaba /tmp completo — cualquiera que llegara al server
@@ -340,23 +1158,20 @@ def abrir_radio_musica() -> str:
 
 def _reemplazar_proceso_madeline():
     print("[*] Reiniciando el proceso de Madeline...", flush=True)
-    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+    ejecutable = sys.executable
+    argumentos = [ejecutable, os.path.abspath(__file__)]
+    runtime = _runtime_activo()
+    if runtime is not None and runtime.autorizar_reemplazo():
+        os.execv(ejecutable, argumentos)
 
 
 def reiniciar_servidor_madeline() -> str:
-    """Reinicia el PROCESO de Madeline (no el sistema operativo), para
-    aplicar cambios de código sin necesitar una terminal.
+    """Solicita un reinicio condicionado al cierre verificado del runtime."""
+    runtime = _runtime_activo()
+    if runtime is None or not runtime.programar_reinicio(_reemplazar_proceso_madeline):
+        return "No pude programar el reinicio de Madeline."
+    return "Solicité reiniciar Madeline. El proceso se reemplazará si el cierre se verifica."
 
-    Antes usaba systemctl --user restart madeline-server, pero ese
-    servicio no existe: Madeline arranca con un exec-once de Hyprland.
-    os.execv reemplaza este proceso por uno nuevo con el código
-    actualizado (mismo PID, así que sigue colgado del exec-once).
-    Se espera unos segundos para que alcance a responder y hablar."""
-    threading.Timer(6, _reemplazar_proceso_madeline).start()
-    return (
-        "Reiniciando el servidor de Madeline. "
-        "Va a tardar unos segundos en volver."
-    )
 
 
 def gestor_paquetes_disponible() -> str:
@@ -596,7 +1411,6 @@ def estado_sistema() -> str:
 # ver https://console.groq.com/docs/vision si cambia). Es una
 # llamada APARTE del modelo de texto normal (MODEL): manda una
 # imagen, así que necesita su propio modelo compatible.
-MODEL_VISION = "qwen/qwen3.6-27b"
 
 # ID de la captura de la última llamada a analizar_pantalla(), para
 # que procesar_mensaje pueda devolverla como imagen junto con la
@@ -710,6 +1524,14 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
     """
     global ULTIMA_CAPTURA_ANALISIS
     ULTIMA_CAPTURA_ANALISIS = None
+    runtime = _runtime_activo()
+    if runtime is not None and runtime.proveedores.cliente_groq is None:
+        return Resultado(
+            ok=False,
+            mensaje="No pude analizar la pantalla: falta configurar GROQ_API_KEY para visión.",
+            evidencia={"tipo_error": "configuracion"},
+            estado=EstadoResultado.FAILURE,
+        )
 
     # 1280 px en vez de 1920: el modelo de visión cobra por
     # resolución, así gasta ~la mitad de tokens y el texto en
@@ -775,12 +1597,13 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
         imagen_bytes = await asyncio.to_thread(_leer_imagen)
         extension = "jpeg" if ruta.endswith(".jpg") else "png"
 
-        prov = obtener_llm_provider()
-        texto_respuesta = await prov.analizar_vision(
+        prov = await obtener_vision_provider_async()
+        texto_respuesta = await ejecutar_trabajo_runtime(
+            "Groq", "visión", prov.analizar_vision,
             imagen_bytes=imagen_bytes,
             extension=extension,
             pregunta=pregunta,
-            model=MODEL_VISION,
+            model=getattr(prov, "default_vision_model", MODEL_VISION),
         )
 
         if not texto_respuesta:
@@ -3812,7 +4635,12 @@ async def ejecutar_comandos_locales_async(comandos, origen: str = "pc"):
     resultados = []
 
     for nombre, args in comandos:
-        resultado = ejecutar_comando_local(nombre, args)
+        if nombre in ("memoria_guardar", "memoria_olvidar", "memoria_consultar"):
+            resultado = await ejecutar_trabajo_runtime(
+                "SQLite", nombre, ejecutar_en_hilo, ejecutar_comando_local, nombre, args
+            )
+        else:
+            resultado = ejecutar_comando_local(nombre, args)
         if inspect.isawaitable(resultado):
             resultado = await resultado
         res_norm = normalizar_resultado(resultado, nombre)
@@ -4389,7 +5217,9 @@ async def llamar_groq(parametros: dict):
     del mismo origen puede comenzar mientras el hilo anterior sigue activo;
     el lock de asyncio no previene esa concurrencia a nivel de hilos."""
     try:
-        return await asyncio.to_thread(client.chat.completions.create, **parametros)
+        cliente = _exigir_cliente_groq(await _proveedores_async())
+        return await ejecutar_trabajo_runtime("Groq", "fachada Groq", ejecutar_en_hilo,
+                                              cliente.chat.completions.create, **parametros)
     except RateLimitError as e:
         print(f"[!] Groq sin cuota (429): {e}")
         raise SinCuotaGroq() from e
@@ -4407,7 +5237,9 @@ async def llamar_groq(parametros: dict):
         sin_tools = {k: v for k, v in parametros.items() if k not in ("tools", "tool_choice")}
 
         try:
-            return await asyncio.to_thread(client.chat.completions.create, **sin_tools)
+            cliente = _exigir_cliente_groq(await _proveedores_async())
+            return await ejecutar_trabajo_runtime("Groq", "reintento Groq", ejecutar_en_hilo,
+                                                  cliente.chat.completions.create, **sin_tools)
         except RateLimitError as e2:
             raise SinCuotaGroq() from e2
         except APITimeoutError as e2:
@@ -4418,6 +5250,11 @@ async def llamar_groq(parametros: dict):
             raise HTTPException(status_code=500, detail=f"Error al contactar con la IA: {e2}")
 
 
+async def _generar_con_proveedor(proveedor, solicitud):
+    recurso = "ollama" if proveedor.nombre == "ollama" else "Groq"
+    return await ejecutar_trabajo_runtime(recurso, "conversación LLM", proveedor.generar_respuesta, solicitud)
+
+
 async def resumir_busqueda(pregunta: str, resultados_web: str) -> str:
     """Segunda llamada, lo más barata posible: sin historial, sin
     tools, prompt corto y snippets recortados (~500 tokens en total)."""
@@ -4426,14 +5263,13 @@ async def resumir_busqueda(pregunta: str, resultados_web: str) -> str:
             LLMMessage.system(system_prompt_con_fecha(SYSTEM_PROMPT_BUSQUEDA)),
             LLMMessage.user(f"Pregunta: {pregunta}\n\n{resultados_web[:1500]}"),
         ],
-        model=MODEL,
         temperature=0.2,
         max_tokens=250,
         reasoning_effort="low",
     )
 
     try:
-        respuesta: LLMResponse = await llm_provider.generar_respuesta(solicitud)
+        respuesta: LLMResponse = await _generar_con_proveedor(await obtener_llm_provider_async(), solicitud)
         texto = limpiar_texto_para_voz(respuesta.texto or "")
         if respuesta.finish_reason == "length":
             texto = recortar_a_oracion_completa(texto)
@@ -4676,7 +5512,17 @@ async def _procesar_mensaje(
 
         # 1. REPETICIÓN SEGURA DE ACCIÓN PREVIA
         if intencion == "REPETICION_ACCION":
-            exito_rep, resp_rep = procesar_repeticion_accion(origen=origen)
+            accion_rep = acciones_locales_recientes.get(origen)
+            if accion_rep is not None and accion_rep.comando in ("memoria_guardar", "memoria_olvidar", "memoria_consultar"):
+                exito_rep, resp_rep = await ejecutar_trabajo_runtime(
+                    "SQLite",
+                    f"repetición {accion_rep.comando}",
+                    ejecutar_en_hilo,
+                    procesar_repeticion_accion,
+                    origen=origen,
+                )
+            else:
+                exito_rep, resp_rep = procesar_repeticion_accion(origen=origen)
             registro["ruta"] = "repeticion"
             print(f"[Madeline] {resp_rep}")
             audio_path_response = await procesar_salida_de_voz(resp_rep, origen)
@@ -4751,7 +5597,10 @@ async def _procesar_mensaje(
             dato = memoria.dato_personal(mensaje_usuario)
             if dato:
                 print(f"[*] Memoria: dato personal -> {dato}")
-                memoria.guardar_en_segundo_plano(dato)
+                try:
+                    memoria.guardar_en_segundo_plano(dato)
+                except RuntimeError as exc:
+                    print(f"[!] Memoria en segundo plano omitida: {exc}")
 
         if comandos:
             print(f"[*] Router local: {comandos}")
@@ -4827,7 +5676,10 @@ async def _procesar_mensaje(
             mensajes_llm.append(LLMMessage.system(contexto))
 
         # Recuerdos a largo plazo: solo los 2-3 relevantes, o nada.
-        recuerdos = await asyncio.to_thread(memoria.contexto_recuerdos, mensaje_usuario)
+        recuerdos = await ejecutar_trabajo_runtime(
+            "SQLite", "contexto de recuerdos", ejecutar_en_hilo,
+            memoria.contexto_recuerdos, mensaje_usuario,
+        )
         if recuerdos:
             print(f"[*] Memoria: {recuerdos}")
             mensajes_llm.append(LLMMessage.system(recuerdos))
@@ -4849,7 +5701,8 @@ async def _procesar_mensaje(
         mensajes_llm.append(LLMMessage.user(mensaje_usuario))
 
         tools_mensaje = tools_necesarias(mensaje_usuario)
-        registro["ruta"] = "groq"
+        proveedor = await obtener_llm_provider_async()
+        registro["ruta"] = proveedor.nombre
         registro["tools_enviadas"] = [t["function"]["name"] for t in tools_mensaje]
 
         tools_definiciones: Optional[list[LLMToolDefinition]] = None
@@ -4873,12 +5726,13 @@ async def _procesar_mensaje(
             temperature=0.2,
             max_tokens=350,
             reasoning_effort="low",
-            model=MODEL,
         )
 
         try:
-            response: LLMResponse = await llm_provider.generar_respuesta(solicitud)
+            response: LLMResponse = await _generar_con_proveedor(proveedor, solicitud)
         except LLMRateLimitError:
+            if proveedor.nombre == "ollama":
+                raise HTTPException(status_code=429, detail="Ollama no puede aceptar más solicitudes ahora.")
             registro["ruta"] = "sin_cuota"
             return await responder_sin_cuota(origen)
         except LLMTimeoutError as e:
@@ -4893,11 +5747,12 @@ async def _procesar_mensaje(
                 temperature=0.2,
                 max_tokens=350,
                 reasoning_effort="low",
-                model=MODEL,
             )
             try:
-                response = await llm_provider.generar_respuesta(solicitud_sin_tools)
+                response = await _generar_con_proveedor(proveedor, solicitud_sin_tools)
             except LLMRateLimitError:
+                if proveedor.nombre == "ollama":
+                    raise HTTPException(status_code=429, detail="Ollama no puede aceptar más solicitudes ahora.")
                 registro["ruta"] = "sin_cuota"
                 return await responder_sin_cuota(origen)
             except LLMTimeoutError as e2:
@@ -4948,7 +5803,13 @@ async def _procesar_mensaje(
                     else:
                         extra = {"mensaje": mensaje_usuario} if fn_name in TOOLS_CON_MENSAJE else {}
                         try:
-                            resultado = TOOLS_FUNCIONES[fn_name](**fn_args, **extra)
+                            funcion = TOOLS_FUNCIONES[fn_name]
+                            if fn_name in ("memoria_guardar", "memoria_olvidar", "memoria_consultar"):
+                                resultado = await ejecutar_trabajo_runtime(
+                                    "SQLite", fn_name, ejecutar_en_hilo, funcion, **fn_args, **extra
+                                )
+                            else:
+                                resultado = funcion(**fn_args, **extra)
                             if inspect.isawaitable(resultado):
                                 resultado = await resultado
                         except TypeError as e:
@@ -5022,7 +5883,10 @@ async def _procesar_mensaje(
         if not response.tool_calls or any(
             nombre == "respuesta_busqueda" for nombre, _, _ in resultados_tool
         ):
-            memoria.guardar_conversacion(mensaje_usuario, texto_final)
+            try:
+                memoria.guardar_conversacion(mensaje_usuario, texto_final)
+            except RuntimeError as exc:
+                print(f"[!] Memoria de conversación omitida: {exc}")
 
         print(f"[Madeline] {texto_final}")
 
@@ -5049,7 +5913,9 @@ MINUTOS_VIDA_ARCHIVOS = _tts.MINUTOS_VIDA_ARCHIVOS
 
 
 def __getattr__(name: str):
-    """Resuelve dinámicamente PROCESO_VOZ_PC para mantener compatibilidad con inspección externa."""
+    """Resuelve las fachadas perezosas de Groq y TTS."""
+    if name == "client":
+        return _cliente_groq()
     if name == "PROCESO_VOZ_PC":
         return _tts._PROCESO_VOZ_PC
     raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
@@ -5214,6 +6080,4 @@ app.include_router(router_audio)
 if __name__ == "__main__":
     import uvicorn
     print("Iniciando Madeline FastAPI en http://0.0.0.0:8000")
-    # Recuerdos guardados con Ollama apagado: se completan de fondo.
-    threading.Thread(target=memoria.rellenar_embeddings, daemon=True).start()
     uvicorn.run(app, host="0.0.0.0", port=8000)

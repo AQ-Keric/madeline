@@ -1,5 +1,7 @@
 """Pruebas unitarias para services.system y compatibilidad con la fachada en Stage 4.1."""
 
+import aislamiento_escritorio  # noqa: F401
+
 import os
 import subprocess
 import threading

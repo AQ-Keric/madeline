@@ -15,6 +15,8 @@ Cubre:
 12. Inyección desacoplada del proveedor STT mediante fijar_stt_provider / get_stt_provider.
 """
 
+import aislamiento_escritorio  # noqa: F401
+
 import os
 import sys
 import unittest
@@ -202,14 +204,16 @@ class TestRouterAudio(unittest.IsolatedAsyncioTestCase):
         prov = MockSTTProvider(STTRateLimitError("TPM exceeded", provider="groq"))
         ms.fijar_stt_provider(prov)
 
-        r = self.client.post(
-            "/comando_audio?origen=pc",
-            files={"audio": ("orden.wav", self.dummy_audio, "audio/wav")},
-        )
+        with mock.patch.object(ms, "procesar_salida_de_voz", return_value=None) as voz:
+            r = self.client.post(
+                "/comando_audio?origen=pc",
+                files={"audio": ("orden.wav", self.dummy_audio, "audio/wav")},
+            )
 
         self.assertEqual(r.status_code, 200)
         datos = r.json()
         self.assertIn("me quedé sin cuota de Groq por ahora", datos["response"])
+        voz.assert_awaited_once_with(ms.MENSAJE_SIN_CUOTA, "pc")
 
     # -------------------------------------------------------------------------
     # 4. Mapeo de Timeout

@@ -1,4 +1,6 @@
 """Tests de la palabra de activación (sin micrófono ni modelo de Vosk)."""
+
+import aislamiento_escritorio  # noqa: F401
 import os
 import sys
 import unittest

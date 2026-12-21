@@ -1,4 +1,6 @@
 """Las órdenes de música se resuelven en local con muchas formas de decirlas."""
+
+import aislamiento_escritorio  # noqa: F401
 import unittest
 from unittest import mock  # noqa: F401
 

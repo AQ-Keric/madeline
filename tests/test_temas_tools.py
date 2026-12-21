@@ -2,6 +2,8 @@
 
 Nada de esto llama a Groq: solo revisa qué schemas se mandarían.
 """
+
+import aislamiento_escritorio  # noqa: F401
 import os
 import unittest
 

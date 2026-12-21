@@ -1,9 +1,10 @@
 """Pruebas unitarias para services.screen y desacoplamiento de routers en U-3.1."""
 
+import aislamiento_escritorio
+
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -310,16 +311,7 @@ class TestImportacionesAisladasSubprocesos(unittest.TestCase):
     """Verifica que cada router y módulo se pueda importar en subprocesos limpios sin importar la fachada."""
 
     def _ejecutar_subproceso(self, codigo: str):
-        env = dict(os.environ)
-        env["PYTHONPATH"] = "server"
-        env["GROQ_API_KEY"] = "test"
-        res = subprocess.run(
-            [sys.executable, "-c", codigo],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        res = aislamiento_escritorio.ejecutar_python_protegido(codigo)
         self.assertEqual(
             res.returncode,
             0,

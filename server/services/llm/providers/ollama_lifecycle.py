@@ -419,25 +419,39 @@ def inodo_socket_sigue_escuchando(
     inodo_esperado: int,
     puerto: int,
     proc_root: str = "/proc",
-) -> bool:
-    """Comprueba conservadoramente si el inodo del socket original sigue en LISTEN."""
-    puerto_hex = f"{puerto:04X}"
-    for nombre_tabla in ("tcp", "tcp6"):
-        ruta_tabla = os.path.join(proc_root, "net", nombre_tabla)
-        if not os.path.exists(ruta_tabla):
-            continue
+    *,
+    familia: Optional[str] = None,
+) -> Optional[bool]:
+    """True si escucha, False si se comprobó ausencia, None si no es observable."""
+    tablas = (familia,) if familia in ("tcp", "tcp6") else ("tcp", "tcp6")
+    encontrado = False
+    for nombre_tabla in tablas:
+        ancho = 32 if nombre_tabla == "tcp6" else 8
+        direccion = rf"[0-9A-Fa-f]{{{ancho}}}:[0-9A-Fa-f]{{4}}"
+        fila = re.compile(
+            rf"\s*[0-9]+:\s+({direccion})\s+{direccion}\s+([0-9A-Fa-f]{{2}})"
+            r"\s+[0-9A-Fa-f]{8}:[0-9A-Fa-f]{8}\s+[0-9A-Fa-f]{2}:[0-9A-Fa-f]{8}"
+            r"\s+[0-9A-Fa-f]{8}\s+[0-9]+\s+[0-9]+\s+([0-9]+)"
+            r"(?:\s+[0-9]+\s+[0-9A-Fa-f]+(?:\s+[0-9]+){0,4}(?:\s+-?[0-9]+)?)?\s*"
+        )
         try:
-            with open(ruta_tabla, "r", encoding="utf-8", errors="replace") as f:
-                next(f, None)
-                for linea in f:
-                    partes = linea.strip().split()
-                    if len(partes) >= 10 and partes[3] == "0A":
-                        if partes[1].upper().endswith(f":{puerto_hex}"):
-                            if int(partes[9]) == inodo_esperado:
-                                return True
+            with open(os.path.join(proc_root, "net", nombre_tabla), encoding="ascii") as tabla:
+                cabecera = next(tabla, "").split()
+                if (cabecera[:2] != ["sl", "local_address"] or cabecera[2:4] not in
+                        (["rem_address", "st"], ["remote_address", "st"])):
+                    return None
+                for linea in tabla:
+                    coincidencia = fila.fullmatch(linea)
+                    if coincidencia is None:
+                        return None
+                    local, estado, inodo = coincidencia.groups()
+                    if not 1 <= int(estado, 16) <= 13:
+                        return None
+                    if estado.upper() == "0A" and int(local.split(":")[1], 16) == puerto:
+                        encontrado |= int(inodo) == inodo_esperado
         except (OSError, ValueError):
-            return True  # Fail-closed ante imposibilidad de lectura
-    return False
+            return None
+    return encontrado
 
 
 def leer_pids_cgroup(ruta_cgroup_abs: str) -> Optional[set[int]]:
@@ -452,30 +466,53 @@ def leer_pids_cgroup(ruta_cgroup_abs: str) -> Optional[set[int]]:
                 txt = linea.strip()
                 if txt.isdigit():
                     pids.add(int(txt))
+                elif txt:
+                    return None
         return pids
     except OSError:
         return None
 
 
-def cgroup_esta_vacio_o_eliminado(ruta_cgroup_abs: str) -> bool:
-    """Confirma objetivamente que el cgroup no tiene procesos o fue eliminado."""
-    if not os.path.exists(ruta_cgroup_abs):
-        return True
-    pids = leer_pids_cgroup(ruta_cgroup_abs)
-    if pids is None or len(pids) > 0:
-        return False
+def cgroup_esta_vacio_o_eliminado(
+    ruta_cgroup_abs: str,
+    *,
+    raiz: Optional[str] = None,
+    identidad_raiz: Optional[tuple[int, int]] = None,
+    identidad_cgroup: Optional[tuple[int, int]] = None,
+) -> bool:
+    """Exige evidencia del subárbol, o ausencia bajo una raíz todavía verificable."""
+    def raiz_visible():
+        if raiz is None or identidad_raiz is None:
+            return False
+        estado = os.stat(raiz)
+        with os.scandir(raiz):
+            return (estado.st_dev, estado.st_ino) == identidad_raiz
 
-    ruta_events = os.path.join(ruta_cgroup_abs, "cgroup.events")
-    if os.path.exists(ruta_events):
+    try:
+        estado = os.stat(ruta_cgroup_abs)
+    except FileNotFoundError:
         try:
-            with open(ruta_events, "r", encoding="utf-8", errors="replace") as f:
-                contenido = f.read()
-            for linea in contenido.splitlines():
-                if linea.startswith("populated "):
-                    return linea.split()[1] == "0"
+            return identidad_cgroup is not None and raiz_visible()
         except OSError:
             return False
-    return True
+    except OSError:
+        return False
+
+    try:
+        if raiz is not None and not raiz_visible():
+            return False
+        identidad = (estado.st_dev, estado.st_ino)
+        if identidad_cgroup is not None and identidad != identidad_cgroup:
+            return False
+        with open(os.path.join(ruta_cgroup_abs, "cgroup.events"), encoding="utf-8") as eventos:
+            poblacion = [linea.split() for linea in eventos if linea.split()[:1] == ["populated"]]
+        final = os.stat(ruta_cgroup_abs)
+        return (poblacion == [["populated", "0"]]
+                and identidad == (final.st_dev, final.st_ino)
+                and (raiz is None or raiz_visible()))
+    except (OSError, UnicodeError):
+        return False
+
 
 
 def _verificar_mountinfo_cgroup_inaccesible(pid: int, proc_root: str = "/proc") -> bool:
@@ -583,6 +620,7 @@ class OllamaServerManager:
         command_runner: Optional[Callable[..., CommandResult]] = None,
         nvidia_smi_runner: Optional[Callable[..., CommandResult]] = None,
         pidfd_opener: Optional[Callable[[int, int], int]] = None,
+        pidfd_signaler: Optional[Callable[[int, int], None]] = None,
         startup_timeout_s: float = 10.0,
         stop_timeout_s: float = 5.0,
         health_probe: Optional[Callable[[str], bool]] = None,
@@ -602,6 +640,7 @@ class OllamaServerManager:
         self._run_cmd = command_runner or _default_command_runner
         self._nvidia_smi_runner = nvidia_smi_runner or _default_command_runner
         self._pidfd_opener = pidfd_opener
+        self._pidfd_signaler = pidfd_signaler
         self._startup_timeout_s = startup_timeout_s
         self._stop_timeout_s = stop_timeout_s
         self._health_probe = health_probe
@@ -616,8 +655,14 @@ class OllamaServerManager:
         self._control_group: Optional[str] = None
         self._main_pid: Optional[int] = None
         self._main_starttime: Optional[int] = None
+        self._invocation_id: Optional[str] = None
+        self._ultimo_invocation_id_verificado: Optional[str] = None
+        self._detencion_verificada_por_kernel: bool = False
         self._inodo_socket_original: Optional[int] = None
         self._ultimo_inodo_socket: Optional[int] = None
+        self._familia_socket: Optional[str] = None
+        self._identidad_raiz_cgroup: Optional[tuple[int, int]] = None
+        self._identidad_cgroup: Optional[tuple[int, int]] = None
         self._runners: dict[int, RunnerHandle] = {}
         self._aislamiento_verificado: bool = False
         self._cerrado: bool = False
@@ -639,6 +684,10 @@ class OllamaServerManager:
     @property
     def base_url(self) -> str:
         return self._base_url
+
+    @property
+    def keep_alive(self) -> Union[int, float, str]:
+        return self._keep_alive
 
     @property
     def unit_name(self) -> Optional[str]:
@@ -699,10 +748,15 @@ class OllamaServerManager:
         for linea in stdout.splitlines():
             if "=" in linea:
                 clave, valor = linea.split("=", 1)
-                props[clave.strip()] = valor.strip()
+                clave = clave.strip()
+                if clave in props:
+                    raise LLMConnectionError(
+                        f"Propiedad repetida en la respuesta de systemd: {clave}.", provider="ollama"
+                    )
+                props[clave] = valor.strip()
         return props
 
-    def _consultar_unidad_systemd(self, unit_name: str) -> dict[str, str]:
+    def _consultar_unidad_systemd(self, unit_name: str, *, timeout: float = 5.0) -> dict[str, str]:
         res = self._run_cmd(
             [
                 "systemctl",
@@ -722,6 +776,10 @@ class OllamaServerManager:
                 "-p",
                 "MainPID",
                 "-p",
+                "InvocationID",
+                "-p",
+                "Job",
+                "-p",
                 "PrivateUsers",
                 "-p",
                 "KillMode",
@@ -734,7 +792,7 @@ class OllamaServerManager:
                 "-p",
                 "ExecMainStatus",
             ],
-            timeout=5.0,
+            timeout=timeout,
         )
         if res.returncode != 0:
             raise LLMConnectionError(
@@ -870,6 +928,9 @@ class OllamaServerManager:
                 provider="ollama",
             )
 
+        inv_id = props.get("InvocationID", "").strip() or None
+        with self._lock:
+            self._ultimo_invocation_id_verificado = inv_id
         return control_group, main_pid, stat_main.starttime, tipo_enlace, inodo
 
     def _esperar_y_validar_arranque(self, unit_name: str) -> None:
@@ -883,6 +944,8 @@ class OllamaServerManager:
                         f"El servidor Ollama en {self._base_url} aún no responde al endpoint de salud.",
                         provider="ollama",
                     )
+                raiz_cgroup = os.stat(self._cgroup_root)
+                cgroup = os.stat(os.path.join(self._cgroup_root, control_group.lstrip("/")))
                 handle = abrir_pidfd_verificado(
                     main_pid,
                     starttime_esperado=starttime,
@@ -895,8 +958,13 @@ class OllamaServerManager:
                     self._control_group = control_group
                     self._main_pid = main_pid
                     self._main_starttime = starttime
+                    self._invocation_id = self._ultimo_invocation_id_verificado
+                    self._detencion_verificada_por_kernel = False
                     self._inodo_socket_original = inodo
                     self._ultimo_inodo_socket = inodo
+                    self._familia_socket = "tcp6" if _tipo == "LOOPBACK_IPV6" else "tcp"
+                    self._identidad_raiz_cgroup = (raiz_cgroup.st_dev, raiz_cgroup.st_ino)
+                    self._identidad_cgroup = (cgroup.st_dev, cgroup.st_ino)
                     self._aislamiento_verificado = True
                     self._ultimo_error_arranque = ""
                     if handle is not None:
@@ -1037,7 +1105,32 @@ class OllamaServerManager:
                 self._coordinator.marcar_no_disponible(str(exc))
                 raise
 
-    def descubrir_runners(self) -> dict[int, RunnerHandle]:
+    def verificar_servidor_activo_sin_iniciar(self) -> bool:
+        """Verifica una unidad gestionada ya activa y aislada sin arrancar systemd-run."""
+        if not self._modo_gestionado:
+            return False
+        if not self._coordinator.esta_disponible():
+            return False
+
+        with self._shutdown_lock:
+            if not self._coordinator.esta_disponible():
+                return False
+            with self._lock:
+                unidad_actual = self._unit_name
+                ya_verificada = self._aislamiento_verificado
+            if unidad_actual is None or not ya_verificada:
+                return False
+            try:
+                self._verificar_unidad_y_aislamiento(unidad_actual)
+                self.descubrir_runners()
+                return True
+            except Exception as exc:
+                with self._lock:
+                    self._aislamiento_verificado = False
+                self._coordinator.marcar_degradado(f"Pérdida de verificación de unidad: {exc}")
+                return False
+
+    def descubrir_runners(self, *, estricto: bool = False) -> dict[int, RunnerHandle]:
         """Descubre runners propios tratando parentesco, grupo y cgroup independientemente.
 
         - Parentesco verificado (`ppid == main_pid`): captura hijos directos incluso si
@@ -1064,6 +1157,8 @@ class OllamaServerManager:
         try:
             entradas = os.listdir(self._proc_root)
         except OSError:
+            if estricto:
+                raise
             with self._lock:
                 return dict(self._runners)
 
@@ -1117,6 +1212,8 @@ class OllamaServerManager:
                 proc_root=self._proc_root,
                 pidfd_opener=self._pidfd_opener,
             )
+            if handle is None and estricto and os.path.lexists(os.path.join(self._proc_root, entrada)):
+                raise OSError(f"No se pudo verificar el runner {pid}.")
             if handle is not None:
                 reemplazar_fd: Optional[RunnerHandle] = None
                 with self._lock:
@@ -1202,46 +1299,89 @@ class OllamaServerManager:
 
         return self._fijar_telemetria_nvidia("SIN_PROCESOS_GPU", "nvidia-smi sin procesos propios en GPU.")
 
-    def _evaluar_limpieza_actual(self) -> tuple[bool, bool, list[int], bool, bool, Optional[str], Optional[str]]:
+    def _cgroup_vacio(self, ruta):
+        return cgroup_esta_vacio_o_eliminado(
+            ruta, raiz=self._cgroup_root, identidad_raiz=self._identidad_raiz_cgroup,
+            identidad_cgroup=self._identidad_cgroup,
+        )
+
+    def _evaluar_limpieza_actual(self, plazo: Optional[float] = None) -> tuple[bool, bool, list[int], bool, bool, Optional[str], Optional[str]]:
         """Evalúa estado de cgroup, pidfds, socket y unidad; libera solo pidfds confirmados MUERTO."""
         with self._lock:
             unit_name = self._unit_name
             control_group = self._control_group
             inodo_orig = self._inodo_socket_original
             ultimo_inodo = self._ultimo_inodo_socket
+            familia = self._familia_socket
             runners_snapshot = list(self._runners.items())
 
+        unidad_detenida = False
+        if unit_name is not None:
+            try:
+                restante = self._restante(plazo, 5.0)
+                if restante <= 0:
+                    raise TimeoutError("Plazo de verificación agotado")
+                props = self._consultar_unidad_systemd(unit_name, timeout=restante)
+                estado = (props.get("LoadState"), props.get("ActiveState"), props.get("SubState"))
+                cgroup_observado = props.get("ControlGroup")
+                unidad_detenida = props.get("Id") == unit_name and props.get("MainPID") == "0" and (
+                    (estado == ("not-found", "inactive", "dead") and cgroup_observado == ""
+                     and self._identidad_cgroup is not None and inodo_orig is not None
+                     and familia in ("tcp", "tcp6"))
+                    or (estado in (("loaded", "inactive", "dead"), ("loaded", "failed", "failed"))
+                        and cgroup_observado in ("", control_group) and cgroup_observado is not None)
+                )
+            except Exception:
+                unidad_detenida = False
+        else:
+            unidad_detenida = True
+
+        descubrimiento_verificado = True
+        if unit_name is not None:
+            try:
+                self.descubrir_runners(estricto=True)
+            except (OSError, TimeoutError):
+                descubrimiento_verificado = False
+            with self._lock:
+                runners_snapshot = list(self._runners.items())
         ruta_cg_abs = (
             os.path.join(self._cgroup_root, control_group.lstrip("/"))
             if control_group
             else None
         )
-        cgroup_vacio = ruta_cg_abs is None or cgroup_esta_vacio_o_eliminado(ruta_cg_abs)
 
         runners_no_confirmados: list[int] = []
-        runners_muertos: list[int] = []
+        runners_muertos: dict[int, RunnerHandle] = {}
         for pid, handle in runners_snapshot:
             if handle.pidfd is not None:
                 estado_proc = _ping_pidfd_vivo(handle.pidfd)
             else:
                 st = parsear_stat_proc(pid, proc_root=self._proc_root)
-                if st is None or st.starttime != handle.starttime or st.state == "Z":
+                if st is None:
+                    try:
+                        os.stat(os.path.join(self._proc_root, str(pid)))
+                    except FileNotFoundError:
+                        estado_proc = EstadoProceso.MUERTO
+                    except OSError:
+                        estado_proc = EstadoProceso.DESCONOCIDO
+                    else:
+                        estado_proc = EstadoProceso.DESCONOCIDO
+                elif st.starttime != handle.starttime or st.state == "Z":
                     estado_proc = EstadoProceso.MUERTO
                 else:
                     estado_proc = EstadoProceso.VIVO
 
             if estado_proc == EstadoProceso.MUERTO:
-                runners_muertos.append(pid)
+                runners_muertos[pid] = handle
             else:
                 runners_no_confirmados.append(pid)
 
         # Cerrar y descartar únicamente los pidfds cuya terminación quedó confirmada
         handles_a_cerrar: list[RunnerHandle] = []
         with self._lock:
-            for pid in runners_muertos:
-                h = self._runners.pop(pid, None)
-                if h is not None:
-                    handles_a_cerrar.append(h)
+            for pid, handle in runners_muertos.items():
+                if self._runners.get(pid) is handle:
+                    handles_a_cerrar.append(self._runners.pop(pid))
         for h in handles_a_cerrar:
             h.cerrar_fd()
 
@@ -1251,28 +1391,24 @@ class OllamaServerManager:
                 inodo_vigilado,
                 self._port,
                 proc_root=self._proc_root,
-            ):
+                familia=familia,
+            ) is not False:
                 socket_cerrado = False
                 break
 
-        unidad_detenida = False
-        if unit_name is not None:
-            try:
-                props = self._consultar_unidad_systemd(unit_name)
-                load_state = props.get("LoadState", "")
-                active_state = props.get("ActiveState", "")
-                sub_state = props.get("SubState", "")
-                unidad_detenida = load_state == "not-found" or (
-                    active_state in ("inactive", "failed") and sub_state == "dead"
-                )
-            except Exception:
-                unidad_detenida = False
-        else:
-            unidad_detenida = True
+        cgroup_vacio = ruta_cg_abs is None or self._cgroup_vacio(ruta_cg_abs)
+        if plazo is not None and self._restante(plazo, 5.0) <= 0:
+            unidad_detenida = False
+
+        if self._coordinator.tiene_inferencia_sin_verificar():
+            if not control_group or self._identidad_cgroup is None:
+                cgroup_vacio = False
+            if inodo_orig is None or familia is None:
+                socket_cerrado = False
 
         return (
             cgroup_vacio,
-            not runners_no_confirmados,
+            descubrimiento_verificado and not runners_no_confirmados,
             runners_no_confirmados,
             socket_cerrado,
             unidad_detenida,
@@ -1280,7 +1416,27 @@ class OllamaServerManager:
             control_group,
         )
 
-    def detener(self) -> bool:
+    def _identidad_registrada(self):
+        # El llamador mantiene _lock.
+        return (self._unit_name, self._control_group, self._main_pid, self._main_starttime,
+                self._invocation_id, self._inodo_socket_original, self._ultimo_inodo_socket,
+                self._familia_socket, self._identidad_raiz_cgroup, self._identidad_cgroup)
+
+    def _confirmar_limpieza(self, identidad, titular):
+        def retirar_identidad():
+            (self._unit_name, self._control_group, self._main_pid, self._main_starttime,
+             self._invocation_id, self._inodo_socket_original, self._ultimo_inodo_socket,
+             self._familia_socket, self._identidad_raiz_cgroup, self._identidad_cgroup) = (None,) * len(identidad)
+            self._aislamiento_verificado = False
+            self._detencion_verificada_por_kernel = False
+            self._cerrado = True
+
+        with self._lock:
+            if self._identidad_registrada() != identidad or self._runners:
+                return False
+            return self._coordinator.confirmar_detencion(titular, retirar_identidad)
+
+    def detener(self, *, plazo: Optional[float] = None) -> bool:
         """Detiene la unidad transitoria y verifica cgroup vacío, pidfds muertos y socket cerrado.
 
         Si persisten runners vivos/inciertos, conserva sus pidfds para seguimiento posterior,
@@ -1289,84 +1445,164 @@ class OllamaServerManager:
         if not self._modo_gestionado:
             return True
 
-        with self._shutdown_lock:
-            return self._detener_serializado()
+        if plazo is None:
+            with self._shutdown_lock:
+                return self._detener_serializado()
+        if not self._shutdown_lock.acquire(timeout=self._restante(plazo, float("inf"))):
+            return False
+        try:
+            return self._detener_serializado(plazo)
+        finally:
+            self._shutdown_lock.release()
 
-    def _detener_serializado(self) -> bool:
+    @staticmethod
+    def _restante(plazo, limite):
+        return limite if plazo is None else min(limite, max(0.0, plazo - time.monotonic()))
+
+    def _terminar_por_identidad_kernel(self, plazo: Optional[float] = None) -> tuple[bool, str]:
+        """Termina la unidad por identidad de kernel (pidfd_send_signal + cgroup.kill)."""
+        with self._lock:
+            control_group = self._control_group
+            identidad_raiz = self._identidad_raiz_cgroup
+            identidad_cg = self._identidad_cgroup
+            runners_snapshot = list(self._runners.items())
+
+        if control_group is None or identidad_raiz is None or identidad_cg is None:
+            return False, "No se puede despachar terminación por kernel: identidad de cgroup no verificada."
+
+        try:
+            st_raiz = os.stat(self._cgroup_root)
+        except OSError as exc:
+            return False, f"No se pudo verificar la raíz de cgroup: {exc}"
+        if (st_raiz.st_dev, st_raiz.st_ino) != identidad_raiz:
+            return False, "Identidad de la raíz de cgroup cambió antes de despachar terminación por kernel."
+
+        ruta_cg_abs = os.path.join(self._cgroup_root, control_group.lstrip("/"))
+        try:
+            dir_fd = os.open(ruta_cg_abs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            return False, f"No se pudo abrir cgroup verificado: {exc}"
+
+        try:
+            st_dir = os.fstat(dir_fd)
+            if (st_dir.st_dev, st_dir.st_ino) != identidad_cg:
+                return False, "Identidad de cgroup cambió antes de despachar terminación por kernel."
+
+            # Fase 1: SIGTERM por pidfd verificado
+            signaler = self._pidfd_signaler or getattr(signal, "pidfd_send_signal", None)
+            senalizado_pidfd = False
+            if signaler is not None:
+                for _, handle in runners_snapshot:
+                    if handle.pidfd is not None:
+                        try:
+                            signaler(handle.pidfd, signal.SIGTERM)
+                            senalizado_pidfd = True
+                        except (ProcessLookupError, PermissionError, OSError):
+                            pass
+            if senalizado_pidfd:
+                deadline_term = time.monotonic() + min(1.0, self._restante(plazo, self._stop_timeout_s))
+                while True:
+                    if self._cgroup_vacio(ruta_cg_abs):
+                        return True, "Terminación confirmada tras SIGTERM por pidfd verificado."
+                    restante = deadline_term - time.monotonic()
+                    if restante <= 0:
+                        break
+                    time.sleep(min(0.05, restante))
+
+            # Fase 2: cgroup.kill atómico sobre dir_fd verificado
+            try:
+                kill_fd = os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                try:
+                    escritos = os.write(kill_fd, b"1")
+                    if escritos != len(b"1"):
+                        raise OSError(f"Escritura incompleta en cgroup.kill ({escritos} bytes).")
+                finally:
+                    os.close(kill_fd)
+                return True, "Terminación despachada por identidad de kernel (cgroup.kill)."
+            except OSError as exc:
+                sigkill_enviado = False
+                sigkill_incompleto = False
+                if signaler is None or not runners_snapshot:
+                    sigkill_incompleto = True
+                else:
+                    for _, handle in runners_snapshot:
+                        if handle.pidfd is None:
+                            sigkill_incompleto = True
+                            continue
+                        try:
+                            signaler(handle.pidfd, signal.SIGKILL)
+                            sigkill_enviado = True
+                        except ProcessLookupError:
+                            pass
+                        except (PermissionError, OSError):
+                            sigkill_incompleto = True
+                if sigkill_enviado and not sigkill_incompleto:
+                    return (
+                        True,
+                        f"Terminación despachada por SIGKILL en pidfd verificado (cgroup.kill no disponible: {exc}).",
+                    )
+                if (senalizado_pidfd or sigkill_enviado) and self._cgroup_vacio(ruta_cg_abs):
+                    return (
+                        True,
+                        f"Terminación confirmada con cgroup vacío tras señalización por pidfd verificado (cgroup.kill fallo: {exc}).",
+                    )
+                return False, f"No se pudo terminar el cgroup verificado (cgroup.kill y SIGKILL fallaron): {exc}"
+        finally:
+            os.close(dir_fd)
+
+    def _detener_serializado(self, plazo: Optional[float] = None) -> bool:
         """Ejecución serializada de detención y verificación bajo _shutdown_lock."""
         with self._lock:
             unit_name = self._unit_name
-            control_group = self._control_group
 
         if unit_name is None:
-            with self._lock:
-                self._aislamiento_verificado = False
-            self._limpiar_runners_fds()
-            return True
+            return self._revalidar_limpieza_serializada(plazo)
 
         self.descubrir_runners()
-
-        try:
-            res = self._run_cmd(["systemctl", "--user", "stop", unit_name], timeout=self._stop_timeout_s)
-            stop_ok = res.returncode == 0
-        except Exception:
-            stop_ok = False
-
-        ruta_cg_abs = (
-            os.path.join(self._cgroup_root, control_group.lstrip("/"))
-            if control_group
-            else None
-        )
-        deadline = time.monotonic() + self._stop_timeout_s
-        while time.monotonic() < deadline:
-            if ruta_cg_abs is None or cgroup_esta_vacio_o_eliminado(ruta_cg_abs):
-                break
-            time.sleep(0.05)
-
-        (
-            cgroup_vacio,
-            todos_runners_muertos,
-            runners_no_confirmados,
-            socket_cerrado,
-            unidad_detenida,
-            _,
-            _,
-        ) = self._evaluar_limpieza_actual()
-
-        limpieza_completa = (
-            stop_ok
-            and cgroup_vacio
-            and todos_runners_muertos
-            and socket_cerrado
-            and unidad_detenida
-        )
-
-        with self._lock:
-            self._aislamiento_verificado = False
-            if limpieza_completa:
-                self._unit_name = None
-                self._control_group = None
-                self._main_pid = None
-                self._main_starttime = None
-                self._inodo_socket_original = None
-                self._ultimo_inodo_socket = None
-                self._cerrado = True
-
-        if not limpieza_completa:
-            self._coordinator.marcar_degradado(
-                f"Limpieza incompleta al detener '{unit_name}' "
-                f"(stop_ok={stop_ok}, cgroup_vacio={cgroup_vacio}, "
-                f"runners_no_confirmados={runners_no_confirmados}, "
-                f"socket_cerrado={socket_cerrado}, unidad_detenida={unidad_detenida})."
-            )
+        propia, motivo = self._verificar_propiedad_serializada(plazo)
+        if not propia:
+            self._coordinator.marcar_degradado(motivo)
             return False
 
-        return True
+        despachada, motivo_term = self._terminar_por_identidad_kernel(plazo)
+        if not despachada:
+            self._coordinator.marcar_degradado(motivo_term)
+            return False
 
-    def _revalidar_limpieza_serializada(self) -> bool:
+        with self._lock:
+            self._detencion_verificada_por_kernel = True
+            self._aislamiento_verificado = False
+
+        deadline = time.monotonic() + self._restante(plazo, self._stop_timeout_s)
+        while True:
+            (
+                cgroup_vacio,
+                todos_runners_muertos,
+                _,
+                socket_cerrado,
+                unidad_detenida,
+                _,
+                _,
+            ) = self._evaluar_limpieza_actual(plazo)
+            if cgroup_vacio and todos_runners_muertos and socket_cerrado and unidad_detenida:
+                break
+            restante = deadline - time.monotonic()
+            if restante <= 0:
+                break
+            time.sleep(min(0.05, restante))
+
+        return self._revalidar_limpieza_serializada(plazo)
+
+    def _revalidar_limpieza_serializada(self, plazo: Optional[float] = None) -> bool:
         """Ejecuta comprobación real de limpieza residual bajo `_shutdown_lock`."""
         with self._lock:
+            identidad = self._identidad_registrada()
             unit_name = self._unit_name
+            detencion_kernel = self._detencion_verificada_por_kernel
+        titular = self._coordinator.estado_actual_snapshot()["titular_id"]
+        if unit_name is None and self._coordinator.tiene_inferencia_sin_verificar():
+            self._coordinator.marcar_degradado("No hay una unidad registrada para verificar la inferencia en drenaje.")
+            return False
 
         (
             cgroup_vacio,
@@ -1376,7 +1612,13 @@ class OllamaServerManager:
             unidad_detenida,
             _,
             _,
-        ) = self._evaluar_limpieza_actual()
+        ) = self._evaluar_limpieza_actual(plazo)
+
+        with self._lock:
+            misma_identidad = self._identidad_registrada() == identidad
+        if not misma_identidad:
+            self._coordinator.marcar_degradado(f"Cambió la identidad durante la revalidación de '{unit_name}'.")
+            return False
 
         limpieza_ok = cgroup_vacio and todos_runners_muertos and socket_cerrado and unidad_detenida
         if not limpieza_ok:
@@ -1387,24 +1629,35 @@ class OllamaServerManager:
             )
             return False
 
-        with self._lock:
-            self._aislamiento_verificado = False
-            self._unit_name = None
-            self._control_group = None
-            self._main_pid = None
-            self._main_starttime = None
-            self._inodo_socket_original = None
-            self._ultimo_inodo_socket = None
-            self._cerrado = True
+        if unit_name is not None and not detencion_kernel:
+            # Sin terminación verificada por kernel, la ausencia observada no
+            # excluye activaciones concurrentes por nombre en systemd.
+            self._coordinator.marcar_degradado(
+                f"Detención de '{unit_name}' sin verificar: falta exclusión de activaciones concurrentes."
+            )
+            return False
+
+        if not self._confirmar_limpieza(identidad, titular):
+            self._coordinator.marcar_degradado(f"Cambió la identidad o el ticket durante la revalidación de '{unit_name}'.")
+            return False
         return True
 
-    def revalidar_limpieza_tras_detencion(self) -> bool:
+
+
+    def revalidar_limpieza_tras_detencion(self, *, plazo: Optional[float] = None) -> bool:
         """Reevalúa limpieza tras una detención previa incompleta sin cambiar estado DEGRADADO."""
         if not self._modo_gestionado:
             return self._coordinator.esta_disponible()
 
-        with self._shutdown_lock:
-            return self._revalidar_limpieza_serializada()
+        if plazo is None:
+            with self._shutdown_lock:
+                return self._revalidar_limpieza_serializada()
+        if not self._shutdown_lock.acquire(timeout=self._restante(plazo, float("inf"))):
+            return False
+        try:
+            return self._revalidar_limpieza_serializada(plazo)
+        finally:
+            self._shutdown_lock.release()
 
     def recuperar_desde_degradado(
         self,
@@ -1417,6 +1670,8 @@ class OllamaServerManager:
             return False
 
         with self._shutdown_lock:
+            if self._coordinator.estado_endpoint == EstadoEndpoint.NO_DISPONIBLE:
+                return False
             with self._lock:
                 telemetria_gpu = self._nvidia_telemetria_estado
 
@@ -1457,76 +1712,95 @@ class OllamaServerManager:
             return False, "Modo externo: prohibido detener o modificar unidades externas."
 
         with self._shutdown_lock:
-            with self._lock:
-                unit_name = self._unit_name
-                control_group = self._control_group
-                main_pid = self._main_pid
-                main_starttime = self._main_starttime
+            return self._verificar_propiedad_serializada()
 
-            if unit_name is None:
-                return False, "No existe unidad gestionada registrada."
+    def _verificar_propiedad_serializada(self, plazo: Optional[float] = None) -> tuple[bool, str]:
+        with self._lock:
+            unit_name = self._unit_name
+            control_group = self._control_group
+            main_pid = self._main_pid
+            main_starttime = self._main_starttime
+            invocation_id = self._invocation_id
 
-            prefijo = f"madeline-ollama-{self._port}-"
-            if not (unit_name.startswith(prefijo) and unit_name.endswith(".service")):
+        if unit_name is None:
+            return False, "No existe unidad gestionada registrada."
+
+        prefijo = f"madeline-ollama-{self._port}-"
+        if not (unit_name.startswith(prefijo) and unit_name.endswith(".service")):
+            return (
+                False,
+                f"Unidad '{unit_name}' no coincide con el prefijo gestionado '{prefijo}*.service'.",
+            )
+
+        if control_group is None or main_pid is None or main_starttime is None:
+            return False, f"Identidad incompleta para verificar propiedad de '{unit_name}'."
+
+        try:
+            restante = self._restante(plazo, 5.0)
+            if restante <= 0:
+                return False, "Plazo de verificación agotado."
+            props = self._consultar_unidad_systemd(unit_name, timeout=restante)
+        except Exception as exc:
+            return False, f"No se pudo consultar identidad systemd de '{unit_name}': {exc}"
+
+        if (props.get("Id") != unit_name
+                or (props.get("LoadState"), props.get("ActiveState"), props.get("SubState"))
+                != ("loaded", "active", "running")):
+            return False, f"Identidad o estado activo de '{unit_name}' no verificable para stop."
+
+        if props.get("Job") not in (None, "", "0"):
+            return False, f"systemd informa un trabajo pendiente para '{unit_name}'."
+
+        if invocation_id is not None:
+            inv_actual = props.get("InvocationID", "").strip()
+            if inv_actual != invocation_id:
                 return (
                     False,
-                    f"Unidad '{unit_name}' no coincide con el prefijo gestionado '{prefijo}*.service'.",
+                    f"InvocationID de '{unit_name}' ({inv_actual!r}) difiere del registrado ({invocation_id!r}).",
                 )
 
-            if control_group is None or main_pid is None or main_starttime is None:
-                return False, f"Identidad incompleta para verificar propiedad de '{unit_name}'."
+        cg_actual = props.get("ControlGroup", "")
+        if cg_actual != control_group:
+            return (
+                False,
+                f"ControlGroup de '{unit_name}' ({cg_actual!r}) difiere del registrado ({control_group!r}).",
+            )
 
-            try:
-                props = self._consultar_unidad_systemd(unit_name)
-            except Exception as exc:
-                return False, f"No se pudo consultar identidad systemd de '{unit_name}': {exc}"
+        pid_texto = props.get("MainPID")
+        if pid_texto is None or not re.fullmatch(r"[0-9]{1,10}", pid_texto):
+            return False, f"MainPID inválido en '{unit_name}'."
 
-            load_state = props.get("LoadState", "")
-            active_state = props.get("ActiveState", "")
-            sub_state = props.get("SubState", "")
-            if load_state == "not-found" or (
-                active_state in ("inactive", "failed") and sub_state == "dead"
-            ):
-                return True, f"Unidad propia '{unit_name}' ya inactiva/eliminada."
+        pid_actual = int(pid_texto)
+        if pid_actual <= 0:
+            return False, f"MainPID de la unidad '{unit_name}' no verificable."
 
-            cg_actual = props.get("ControlGroup", "")
-            if cg_actual != control_group:
+        if pid_actual > 0:
+            if pid_actual != main_pid:
                 return (
                     False,
-                    f"ControlGroup de '{unit_name}' ({cg_actual!r}) difiere del registrado ({control_group!r}).",
+                    f"MainPID de '{unit_name}' ({pid_actual}) difiere del registrado ({main_pid}).",
+                )
+            st = parsear_stat_proc(pid_actual, proc_root=self._proc_root)
+            if st is None or st.starttime != main_starttime:
+                return (
+                    False,
+                    f"starttime de PID {pid_actual} no coincide con la instancia registrada ({main_starttime}).",
+                )
+            if not _verificar_proc_cgroup_pertenece(pid_actual, control_group, proc_root=self._proc_root):
+                return (
+                    False,
+                    f"PID {pid_actual} no pertenece al cgroup registrado '{control_group}'.",
                 )
 
-            try:
-                pid_actual = int(props.get("MainPID", "0"))
-            except ValueError:
-                return False, f"MainPID inválido en '{unit_name}'."
+        return True, f"Propiedad verificada para '{unit_name}' (PID={main_pid})."
 
-            if pid_actual > 0:
-                if pid_actual != main_pid:
-                    return (
-                        False,
-                        f"MainPID de '{unit_name}' ({pid_actual}) difiere del registrado ({main_pid}).",
-                    )
-                st = parsear_stat_proc(pid_actual, proc_root=self._proc_root)
-                if st is None or st.starttime != main_starttime:
-                    return (
-                        False,
-                        f"starttime de PID {pid_actual} no coincide con la instancia registrada ({main_starttime}).",
-                    )
-                if not _verificar_proc_cgroup_pertenece(pid_actual, control_group, proc_root=self._proc_root):
-                    return (
-                        False,
-                        f"PID {pid_actual} no pertenece al cgroup registrado '{control_group}'.",
-                    )
-
-            return True, f"Propiedad verificada para '{unit_name}' (PID={main_pid})."
 
     def cerrar(self) -> bool:
         """Cierre síncrono explícito para shutdown de la aplicación."""
         return self.detener()
 
-    async def aclose(self) -> bool:
+    async def aclose(self, *, plazo: Optional[float] = None) -> bool:
         """Cierre asíncrono explícito sin bloquear el event loop."""
         import asyncio
 
-        return await asyncio.to_thread(self.detener)
+        return await asyncio.to_thread(self.detener, plazo=plazo)

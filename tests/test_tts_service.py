@@ -17,6 +17,8 @@ Cubre:
 13. Fachadas de compatibilidad en server.madeline_server.
 """
 
+import aislamiento_escritorio  # noqa: F401
+
 import asyncio
 import os
 import stat

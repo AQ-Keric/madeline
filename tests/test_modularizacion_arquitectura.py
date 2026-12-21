@@ -1,5 +1,7 @@
 """Pruebas de arquitectura, modularización e identidad de estado para Stage 4.1."""
 
+import aislamiento_escritorio
+
 import inspect
 import os
 import sys
@@ -209,11 +211,8 @@ class TestModularizacionArquitecturaU1(unittest.TestCase):
 
     def test_importacion_directa_routers_sin_ciclo(self):
         """11. routers.audio y routers.deck deben poder importarse directamente sin ciclo ni error."""
-        import subprocess
-        cmd = [
-            sys.executable,
-            "-c",
-            "import sys; sys.path.insert(0, 'server'); from routers import audio, deck; assert audio.router is not None; assert deck.router is not None",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = aislamiento_escritorio.ejecutar_python_protegido(
+            "from routers import audio, deck; "
+            "assert audio.router is not None; assert deck.router is not None"
+        )
         self.assertEqual(res.returncode, 0, f"Fallo al importar routers directamente:\n{res.stderr}")

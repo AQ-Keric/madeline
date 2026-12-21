@@ -28,6 +28,8 @@ Verifica:
 25. Resumen de búsqueda (resumir_busqueda) opera exclusivamente vía LLMRequest/LLMResponse neutral.
 26. El flujo conversacional del núcleo opera exclusivamente vía LLMProvider sin acceder al SDK de Groq.
 """
+
+import aislamiento_escritorio  # noqa: F401
 import asyncio
 import inspect
 import json
@@ -180,7 +182,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
         # Verificación de respuesta procesada y commit de turno
         self.assertIn("Hola Keric", resp.response)
-        self.assertEqual(registro["ruta"], "groq")
+        self.assertEqual(registro["ruta"], self.mock_provider.nombre)
         self.assertEqual(len(ms.historiales_por_origen["pc"]), 1)
         self.assertEqual(ms.historiales_por_origen["pc"][0].usuario, "Hola Madeline, ¿cómo estás hoy?")
 

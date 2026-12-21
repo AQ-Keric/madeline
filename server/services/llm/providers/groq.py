@@ -4,7 +4,6 @@ Implementa LLMProvider envolviendo el SDK oficial de Groq (`groq.Groq`)
 de forma no bloqueante a través de `asyncio.to_thread`.
 """
 
-import asyncio
 import base64
 import json
 import os
@@ -13,6 +12,13 @@ from typing import Any, Optional, Union
 
 import groq
 import httpx
+
+try:
+    from core.runtime import ejecutar_en_hilo
+except ModuleNotFoundError as error:
+    if error.name != "core":
+        raise
+    from server.core.runtime import ejecutar_en_hilo
 
 from ..base import (
     LLMMessage,
@@ -183,9 +189,11 @@ class GroqProvider(LLMProvider):
         default_vision_model: str = DEFAULT_VISION_MODEL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        usar_entorno: bool = True,
         client: Optional[Any] = None,
     ) -> None:
         self._api_key = api_key
+        self._usar_entorno = usar_entorno
         self._default_model = default_model
         self._default_vision_model = default_vision_model
         self._timeout = timeout
@@ -209,7 +217,7 @@ class GroqProvider(LLMProvider):
         if self._client is not None:
             return self._client
 
-        api_key = self._api_key or os.getenv("GROQ_API_KEY")
+        api_key = self._api_key or (os.getenv("GROQ_API_KEY") if self._usar_entorno else None)
         if not api_key:
             raise LLMConfigurationError(
                 "GROQ_API_KEY no está configurada ni provista al inicializar GroqProvider.",
@@ -486,7 +494,7 @@ class GroqProvider(LLMProvider):
             return client.chat.completions.create(**params)
 
         try:
-            response = await asyncio.to_thread(_sync_call)
+            response = await ejecutar_en_hilo(_sync_call)
         except Exception as exc:
             mapped = _mapear_error_groq(exc)
             if mapped is exc:
@@ -568,7 +576,7 @@ class GroqProvider(LLMProvider):
             return client.chat.completions.create(**params)
 
         try:
-            response = await asyncio.to_thread(_sync_call)
+            response = await ejecutar_en_hilo(_sync_call)
         except Exception as exc:
             mapped = _mapear_error_groq(exc)
             if mapped is exc:

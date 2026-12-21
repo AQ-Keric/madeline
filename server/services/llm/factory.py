@@ -35,17 +35,41 @@ def _obtener_resource_manager_si_existe() -> Optional[Any]:
             return None
 
 
+def resolver_nombre_proveedor(provider_name: Optional[str] = None) -> str:
+    """Resuelve la selección antes de inicializar credenciales o recursos."""
+    nombre_raw = (
+        provider_name
+        if provider_name is not None
+        else os.getenv("MADELINE_LLM_PROVIDER", DEFAULT_LLM_PROVIDER)
+    )
+    if not isinstance(nombre_raw, str) or not nombre_raw.strip():
+        raise LLMConfigurationError(
+            "El identificador del proveedor LLM no puede estar vacío.",
+        )
+
+    nombre = nombre_raw.strip().lower()
+
+    if nombre not in ("groq", "ollama"):
+        raise LLMConfigurationError(
+            f"Proveedor LLM '{nombre_raw}' no soportado. Valores válidos: 'groq', 'ollama'.",
+            provider=nombre,
+        )
+    return nombre
+
+
 def crear_proveedor_llm(
     provider_name: Optional[str] = None,
     *,
     groq_api_key: Optional[str] = None,
     groq_client: Optional[Any] = None,
+    groq_usar_entorno: bool = True,
     ollama_base_url: Optional[str] = None,
     ollama_modo_gestionado: bool = True,
     ollama_coordinator: Optional[OllamaCoordinator] = None,
     resource_manager: Optional[Any] = None,
     default_model: Optional[str] = None,
     timeout: Optional[float] = None,
+    register_atexit: bool = True,
 ) -> LLMProvider:
     """Instancia el proveedor LLM configurado explícitamente sin fallback automático.
 
@@ -62,20 +86,10 @@ def crear_proveedor_llm(
         default_model: Sobreescritura opcional del modelo por defecto.
         timeout: Sobreescritura opcional del timeout en segundos.
     """
-    nombre_raw = (
-        provider_name
-        if provider_name is not None
-        else os.getenv("MADELINE_LLM_PROVIDER", DEFAULT_LLM_PROVIDER)
-    )
-    if not isinstance(nombre_raw, str) or not nombre_raw.strip():
-        raise LLMConfigurationError(
-            "El identificador del proveedor LLM no puede estar vacío.",
-        )
-
-    nombre = nombre_raw.strip().lower()
+    nombre = resolver_nombre_proveedor(provider_name)
 
     if nombre == "groq":
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {"usar_entorno": groq_usar_entorno}
         if groq_api_key is not None:
             kwargs["api_key"] = groq_api_key
         if groq_client is not None:
@@ -86,23 +100,21 @@ def crear_proveedor_llm(
             kwargs["timeout"] = timeout
         return GroqProvider(**kwargs)
 
-    if nombre == "ollama":
-        rm = resource_manager if resource_manager is not None else _obtener_resource_manager_si_existe()
-        kwargs_ollama: dict[str, Any] = {
-            "modo_gestionado": ollama_modo_gestionado,
-            "resource_manager": rm,
-        }
-        if ollama_base_url is not None:
-            kwargs_ollama["base_url"] = ollama_base_url
-        if ollama_coordinator is not None:
-            kwargs_ollama["coordinator"] = ollama_coordinator
-        if default_model is not None:
-            kwargs_ollama["default_model"] = default_model
-        if timeout is not None:
-            kwargs_ollama["timeout"] = timeout
-        return OllamaProvider(**kwargs_ollama)
-
-    raise LLMConfigurationError(
-        f"Proveedor LLM '{nombre_raw}' no soportado. Valores válidos: 'groq', 'ollama'.",
-        provider=nombre,
-    )
+    rm = resource_manager if resource_manager is not None else _obtener_resource_manager_si_existe()
+    if rm is None:
+        raise LLMConfigurationError("No se pudo comprobar ResourceManager para Ollama.", provider="ollama")
+    kwargs_ollama: dict[str, Any] = {
+        "modo_gestionado": ollama_modo_gestionado,
+        "resource_manager": rm,
+        "seleccion_explicita": True,
+        "register_atexit": register_atexit,
+    }
+    if ollama_base_url is not None:
+        kwargs_ollama["base_url"] = ollama_base_url
+    if ollama_coordinator is not None:
+        kwargs_ollama["coordinator"] = ollama_coordinator
+    if default_model is not None:
+        kwargs_ollama["default_model"] = default_model
+    if timeout is not None:
+        kwargs_ollama["timeout"] = timeout
+    return OllamaProvider(**kwargs_ollama)

@@ -1,11 +1,13 @@
 """Tests del router local y de las protecciones de seguridad.
 
 Correr desde la raíz del proyecto:
-    .venv/bin/python -m unittest discover tests
+    bash tests/ejecutar_aisladas.sh
 
 No llaman a Groq ni ejecutan nada en el sistema: subprocess y el
 cliente de Groq se reemplazan por mocks.
 """
+
+import aislamiento_escritorio  # noqa: F401
 import json
 import os
 import shlex
@@ -134,9 +136,16 @@ class TestRouterLocal(unittest.TestCase):
 @mock.patch.object(j.subprocess, "run")
 @mock.patch.object(j.subprocess, "Popen")
 class TestListaBlancaApps(unittest.TestCase):
+    def setUp(self):
+        self.socket = self.enterContext(
+            mock.patch.object(j.hyprland, "enviar_comando_socket", return_value=None)
+        )
+
     def test_abrir_app_conocida_usa_nombre_tecnico(self, popen, run):
+        self.socket.return_value = "ok"
         j.abrir_aplicacion("discord")
-        popen.assert_called_once_with(j.comando_hypr_exec("vesktop"))
+        self.socket.assert_called_once_with(j.hyprland.payload_dispatch_exec("vesktop"))
+        popen.assert_not_called()
 
     def test_abrir_juego_de_steam_usa_su_appid(self, popen, run):
         j.abrir_aplicacion("hades")
@@ -144,7 +153,7 @@ class TestListaBlancaApps(unittest.TestCase):
             j.comando_hypr_exec("steam steam://rungameid/1145360")
         )
 
-    def test_alias_en_espanol_abre_la_app_real(self, popen, run):
+    def test_alias_en_espanol_resuelve_el_comando(self, popen, run):
         j.abrir_aplicacion("excel")
         popen.assert_called_once_with(
             j.comando_hypr_exec("libreoffice --calc")
@@ -203,6 +212,11 @@ class TestListaBlancaApps(unittest.TestCase):
 
 @mock.patch.object(j.subprocess, "Popen")
 class TestUrlsNavegador(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            mock.patch.object(j.hyprland, "enviar_comando_socket", return_value=None)
+        )
+
     def test_url_con_comillas_queda_escapada(self, popen):
         url = 'https://ejemplo.com/"; rm -rf ~ #$(whoami)'
         self.assertTrue(j.abrir_url_en_navegador(url))
@@ -622,12 +636,18 @@ class TestEfectoVoz(unittest.IsolatedAsyncioTestCase):
                 with open(ruta, "wb") as f:
                     f.write(b"voz")
 
+        proceso = mock.Mock(returncode=1)
+        proceso.communicate = mock.AsyncMock(return_value=(b"", b"filtro invalido"))
         with tempfile.TemporaryDirectory() as carpeta, \
              mock.patch.object(j.edge_tts, "Communicate", VozFalsa), \
              mock.patch.object(j, "EFECTO_VOZ", "sutil"), \
-             mock.patch.dict(j.FILTROS_VOZ, {"sutil": "filtro_que_no_existe"}):
+             mock.patch.dict(j.FILTROS_VOZ, {"sutil": "filtro_que_no_existe"}), \
+             mock.patch.object(j.shutil, "which", return_value="/falso/ffmpeg"), \
+             mock.patch.object(j.asyncio, "create_subprocess_exec",
+                               return_value=proceso) as ffmpeg:
             salida = os.path.join(carpeta, "r.mp3")
             await j.generar_voz("hola", salida)
+            ffmpeg.assert_awaited_once()
 
             with open(salida, "rb") as f:
                 self.assertEqual(f.read(), b"voz")
@@ -681,6 +701,19 @@ class TestDeck(unittest.TestCase):
     """Los botones del celular llaman tools directo, sin Groq."""
 
     def setUp(self):
+        from routers import deck as router_deck
+
+        self.acciones = {
+            nombre: mock.Mock(return_value="ok")
+            for nombre in j.DECK_ACCIONES
+        }
+        self.enterContext(mock.patch.dict(j.TOOLS_FUNCIONES, self.acciones))
+        self.enterContext(mock.patch.object(router_deck.system, "control_energia",
+                                            self.acciones["control_energia"]))
+        teclado = mock.Mock(spec_set=router_deck.teclado_control)
+        teclado.aplicar_tema.return_value = (True, "ok")
+        teclado.apagar_luces.return_value = (True, "ok")
+        self.teclado = self.enterContext(mock.patch.object(router_deck, "teclado_control", teclado))
         from fastapi.testclient import TestClient
         parche = mock.patch.object(j, "MADELINE_TOKEN", "")
         parche.start()
@@ -691,13 +724,28 @@ class TestDeck(unittest.TestCase):
         return self.cliente.post("/deck/accion", json={"tool": tool, "args": args})
 
     def test_boton_ejecuta_la_tool_sin_groq(self):
-        tool = mock.Mock(return_value="ok")
-        with mock.patch.dict(j.TOOLS_FUNCIONES, {"control_multimedia": tool}), \
-                mock.patch.object(j, "llamar_groq") as groq:
-            r = self.accion("control_multimedia", accion="siguiente")
-        self.assertEqual(r.json()["response"], "ok")
-        tool.assert_called_once_with(accion="siguiente")
+        casos = (
+            ("control_multimedia", {"accion": "siguiente"}),
+            ("abrir_aplicacion", {"app_name": "discord"}),
+            ("cerrar_aplicacion", {"app_name": "discord"}),
+            ("cerrar_todo", {}),
+            ("control_energia", {"accion": "apagar"}),
+        )
+        with mock.patch.object(j, "llamar_groq") as groq:
+            for nombre, argumentos in casos:
+                with self.subTest(tool=nombre):
+                    respuesta = self.accion(nombre, **argumentos)
+                    self.assertEqual(respuesta.json()["response"], "ok")
+                    self.acciones[nombre].assert_called_once_with(**argumentos)
         groq.assert_not_called()
+
+    def test_teclado_respeta_el_contrato_del_servicio(self):
+        teclado = self.teclado
+        respuesta = self.accion("aplicar_tema_teclado", tema="aurora", brillo=30, modelo="kai_65")
+        self.assertEqual(respuesta.json()["response"], "ok")
+        teclado.aplicar_tema.assert_called_once_with("aurora", brillo=30, modelo_id="kai_65")
+        self.assertEqual(self.accion("apagar_teclado").json()["response"], "ok")
+        teclado.apagar_luces.assert_called_once_with()
 
     def test_tool_fuera_de_la_lista_se_rechaza(self):
         self.assertEqual(self.accion("buscar_en_web", consulta="x").status_code, 400)
@@ -717,6 +765,28 @@ class TestDeck(unittest.TestCase):
             ids = [a["id"] for a in self.cliente.get("/deck/apps").json()["apps"]]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(set(ids), j.APPS_PERMITIDAS)
+
+
+class TestAvatarAislado(unittest.TestCase):
+    def test_esconder_solo_elimina_la_marca_interna(self):
+        from pathlib import Path
+
+        marca = Path(j.MARCA_AVATAR_ACTIVO)
+        externa = Path("/sondas/avatar_activo")
+        self.assertEqual(marca.resolve(), Path("/madeline/data/avatar_activo"))
+        self.assertTrue(os.path.ismount(marca.parent))
+        exterior = externa.read_bytes()
+        with mock.patch.object(j.threading, "Timer") as temporizador, \
+             mock.patch.object(j, "ESTADO_AVATAR", j.ESTADO_AVATAR):
+            marca.write_text("avatar ficticio")
+            try:
+                j.mostrar_avatar("esconder")
+                self.assertFalse(marca.exists())
+                self.assertEqual(j.ESTADO_AVATAR, "despedida")
+                temporizador.return_value.start.assert_called_once_with()
+                self.assertEqual(externa.read_bytes(), exterior)
+            finally:
+                marca.unlink(missing_ok=True)
 
 
 class TestRecordatoriosYPestanas(unittest.TestCase):

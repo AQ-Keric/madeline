@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import threading
 import time
@@ -17,6 +18,13 @@ from typing import Any, Optional, Union
 from urllib.parse import urlparse
 
 import httpx
+
+try:
+    from core.runtime import ejecutar_en_hilo
+except ModuleNotFoundError as error:
+    if error.name != "core":
+        raise
+    from server.core.runtime import ejecutar_en_hilo
 
 from ..base import (
     LLMMessage,
@@ -61,6 +69,10 @@ def _normalizar_nombre_modelo(nombre: str) -> str:
     return limpio
 
 
+class _ViolacionAislamientoGPUError(LLMProviderError):
+    """Subclase interna para distinguir violación confirmada de GPU (size_vram != 0)."""
+
+
 def _mapear_error_httpx(exc: Exception) -> LLMError:
     """Mapea excepciones de httpx/transporte a excepciones canónicas del dominio LLM."""
     if isinstance(exc, LLMError):
@@ -96,6 +108,9 @@ class OllamaProvider(LLMProvider):
         http_client: Optional[httpx.AsyncClient] = None,
         intervalo_continuidad_s: float = 0.5,
         coordinator_timeout_s: float = 5.0,
+        seleccion_explicita: bool = False,
+        register_atexit: bool = True,
+        sync_http_client: Optional[httpx.Client] = None,
     ) -> None:
         if num_thread <= 0:
             raise LLMConfigurationError("num_thread debe ser un entero positivo.", provider="ollama")
@@ -111,7 +126,9 @@ class OllamaProvider(LLMProvider):
             server_manager.coordinator if server_manager is not None else OllamaCoordinator()
         )
         self._resource_manager = resource_manager
+        self._seleccion_explicita = seleccion_explicita
         self._external_client = http_client
+        self._sync_external_client = sync_http_client
         self._owned_client: Optional[httpx.AsyncClient] = None
         self._intervalo_continuidad_s = max(0.0, float(intervalo_continuidad_s))
         self._coordinator_timeout_s = float(coordinator_timeout_s)
@@ -142,6 +159,7 @@ class OllamaProvider(LLMProvider):
                 host=host,
                 port=port,
                 keep_alive=keep_alive,
+                register_atexit=register_atexit,
             )
 
     @property
@@ -163,6 +181,17 @@ class OllamaProvider(LLMProvider):
     @property
     def server_manager(self) -> OllamaServerManager:
         return self._server_manager
+
+    @property
+    def keep_alive(self) -> Union[int, float, str]:
+        valor = getattr(self._server_manager, "keep_alive", None)
+        if not isinstance(valor, bool) and isinstance(valor, (int, float, str)):
+            return valor
+        return self._keep_alive
+
+    @property
+    def num_thread(self) -> int:
+        return self._num_thread
 
     @property
     def ultima_telemetria_gpu(self) -> str:
@@ -325,7 +354,7 @@ class OllamaProvider(LLMProvider):
                 provider="ollama",
             )
         if size_vram != 0:
-            raise LLMProviderError(
+            raise _ViolacionAislamientoGPUError(
                 f"Violación de aislamiento GPU: el modelo '{target_model}' reportó size_vram={size_vram} bytes en /api/ps.",
                 provider="ollama",
             )
@@ -474,8 +503,9 @@ class OllamaProvider(LLMProvider):
 
     def _evaluar_admision_recursos(self) -> None:
         if self._resource_manager is None:
-            return
-        decision = self._resource_manager.evaluar_admision()
+            raise LLMProviderError("Admisión local no verificable: falta ResourceManager.", provider="ollama")
+        decision = (self._resource_manager.evaluar_admision(seleccion_explicita=True)
+                    if self._seleccion_explicita else self._resource_manager.evaluar_admision())
         if not decision.admitida:
             raise LLMProviderError(
                 f"Inferencia local denegada por ResourceManager ({decision.motivo.value}): {decision.detalle}",
@@ -484,8 +514,9 @@ class OllamaProvider(LLMProvider):
 
     def _evaluar_continuidad_recursos(self) -> None:
         if self._resource_manager is None:
-            return
-        decision = self._resource_manager.evaluar_continuidad()
+            raise LLMProviderError("Continuidad local no verificable: falta ResourceManager.", provider="ollama")
+        decision = (self._resource_manager.evaluar_continuidad(seleccion_explicita=True)
+                    if self._seleccion_explicita else self._resource_manager.evaluar_continuidad())
         if decision.debe_cancelar:
             raise LLMProviderError(
                 f"Inferencia local cancelada por ResourceManager ({decision.motivo.value}): {decision.detalle}",
@@ -533,7 +564,8 @@ class OllamaProvider(LLMProvider):
             if task.done():
                 self._descartar_operacion(registro, task)
 
-    async def _detener_y_revalidar_protegido(self, *, restaurar_disponible: bool = True) -> bool:
+    async def _detener_y_revalidar_protegido(self, *, restaurar_disponible: bool = True,
+                                           ticket=None) -> bool:
         """Ejecuta la detención gestionada protegiéndola ante cancelaciones repetidas.
 
         No usa asyncio.shield() superficialmente: mantiene una referencia fuerte en
@@ -542,7 +574,7 @@ class OllamaProvider(LLMProvider):
         DISPONIBLE tras confirmar limpieza completa y revalidación (si corresponde).
         """
         stop_task: asyncio.Task[bool] = asyncio.create_task(
-            asyncio.to_thread(self._server_manager.detener)
+            ejecutar_en_hilo(self._server_manager.detener)
         )
         cancelacion_recibida = False
         try:
@@ -554,10 +586,12 @@ class OllamaProvider(LLMProvider):
             limpio = stop_task.result()
             revalidado = False
             if limpio:
-                revalidado = await asyncio.to_thread(
+                revalidado = await ejecutar_en_hilo(
                     self._server_manager.revalidar_limpieza_tras_detencion
                 )
 
+            if limpio and revalidado and ticket is not None:
+                self._coordinator.confirmar_fin(ticket)
             if limpio and revalidado and restaurar_disponible:
                 self._coordinator.marcar_disponible(
                     "Unidad gestionada detenida, cgroup vacío y limpieza verificada tras drenaje."
@@ -589,7 +623,7 @@ class OllamaProvider(LLMProvider):
         op_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._registrar_operacion(self._operaciones_arranque, op_done)
         start_task: asyncio.Task[None] = asyncio.create_task(
-            asyncio.to_thread(self._server_manager.asegurar_servidor_activo)
+            ejecutar_en_hilo(self._server_manager.asegurar_servidor_activo)
         )
         cancelacion_recibida = False
         try:
@@ -620,7 +654,7 @@ class OllamaProvider(LLMProvider):
                         and estado_actual != EstadoEndpoint.NO_DISPONIBLE
                     ):
                         propia_task = asyncio.create_task(
-                            asyncio.to_thread(self._server_manager.verificar_propiedad_unidad_activa)
+                            ejecutar_en_hilo(self._server_manager.verificar_propiedad_unidad_activa)
                         )
                         await self._esperar_tarea_sin_cancelar(propia_task, self._tareas_drenaje)
                         propia, razon_propiedad = propia_task.result()
@@ -656,7 +690,7 @@ class OllamaProvider(LLMProvider):
         solicitud: LLMRequest,
     ) -> LLMResponse:
         """Genera una respuesta CPU-only vía /api/chat en streaming verificando aislamiento."""
-        self._evaluar_admision_recursos()
+        await ejecutar_en_hilo(self._evaluar_admision_recursos)
         target_model = solicitud.model or self._default_model
         req_timeout = float(solicitud.timeout) if solicitud.timeout is not None else self._timeout
         payload = self._construir_payload(solicitud)
@@ -672,7 +706,7 @@ class OllamaProvider(LLMProvider):
                     provider="ollama",
                 )
             try:
-                await asyncio.to_thread(self._server_manager.verificar_nvidia_smi_sin_procesos)
+                await ejecutar_en_hilo(self._server_manager.verificar_nvidia_smi_sin_procesos)
             except LLMProviderError as gpu_err:
                 if self._server_manager.nvidia_telemetria_estado == "VIOLACION_GPU":
                     self._ultimo_ps_verificado = False
@@ -691,11 +725,11 @@ class OllamaProvider(LLMProvider):
                 # Pre-chequeo en servidor externo antes de enviar prompt
                 await self._consultar_ps(client, target_model, exigir_modelo_presente=False, timeout_s=min(req_timeout, 2.0))
 
-            # Transición formal ACQUIRED -> RUNNING antes de abrir el transporte HTTP
-            self._coordinator.marcar_running(ticket)
+            # El perfil y la presión de recursos pueden cambiar durante el arranque.
+            await ejecutar_en_hilo(self._evaluar_admision_recursos)
+            self._coordinator.marcar_running(ticket, verificar_fin=True)
 
             done_recibido = False
-            error_http_limpio = False
             primer_chunk_verificado = False
             texto_chunks: list[str] = []
             hubo_texto_str = False
@@ -715,7 +749,6 @@ class OllamaProvider(LLMProvider):
                     if response.status_code >= 400:
                         raw_err = await response.aread()
                         msg_err = raw_err.decode("utf-8", errors="replace").strip()
-                        error_http_limpio = True
                         if response.status_code == 429:
                             raise LLMRateLimitError(f"Rate limit HTTP 429 de Ollama: {msg_err}", provider="ollama")
                         raise LLMProviderError(
@@ -753,13 +786,13 @@ class OllamaProvider(LLMProvider):
                                     timeout_s=min(req_timeout, 2.0),
                                 )
                                 self._ultimo_ps_verificado = True
-                                await asyncio.to_thread(self._server_manager.descubrir_runners)
-                                await asyncio.to_thread(self._server_manager.verificar_nvidia_smi_sin_procesos)
+                                await ejecutar_en_hilo(self._server_manager.descubrir_runners)
+                                await ejecutar_en_hilo(self._server_manager.verificar_nvidia_smi_sin_procesos)
 
                             ahora = time.monotonic()
                             if ahora - ultimo_check_continuidad >= self._intervalo_continuidad_s:
                                 ultimo_check_continuidad = ahora
-                                self._evaluar_continuidad_recursos()
+                                await ejecutar_en_hilo(self._evaluar_continuidad_recursos)
 
                             modelo_chunk = chunk.get("model")
                             if isinstance(modelo_chunk, str) and modelo_chunk.strip():
@@ -790,6 +823,7 @@ class OllamaProvider(LLMProvider):
                                     raw_tool_calls.extend(chunk_tcs)
 
                             if chunk.get("done") is True:
+                                self._coordinator.confirmar_fin(ticket)
                                 done_recibido = True
                                 finish_reason_raw = chunk.get("done_reason")
                                 break
@@ -820,7 +854,7 @@ class OllamaProvider(LLMProvider):
                     raise
                 raise mapped from exc
             finally:
-                if not done_recibido and not error_http_limpio:
+                if not done_recibido:
                     # Marcar DRAINING y DEGRADADO preventivamente antes de iniciar limpieza protegida
                     self._ultimo_ps_verificado = False
                     self._coordinator.marcar_draining(ticket)
@@ -829,11 +863,245 @@ class OllamaProvider(LLMProvider):
                     )
                     if self._server_manager.modo_gestionado:
                         restaurar = self._server_manager.nvidia_telemetria_estado != "VIOLACION_GPU"
-                        await self._detener_y_revalidar_protegido(restaurar_disponible=restaurar)
+                        await self._detener_y_revalidar_protegido(restaurar_disponible=restaurar, ticket=ticket)
                     else:
                         self._coordinator.marcar_degradado(
                             "Inferencia interrumpida en servidor externo antes de confirmar 'done: true'."
                         )
+
+    def _consultar_ps_sync(
+        self,
+        client: httpx.Client,
+        target_model: str,
+        exigir_modelo_presente: bool,
+        timeout_s: float = 2.0,
+    ) -> None:
+        try:
+            resp = client.get("/api/ps", timeout=timeout_s)
+        except Exception as exc:
+            mapped = _mapear_error_httpx(exc)
+            raise LLMProviderError(
+                f"Aislamiento GPU no verificable (/api/ps no respondió): {mapped}",
+                provider="ollama",
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise LLMProviderError(
+                f"Aislamiento GPU no verificable (/api/ps HTTP {resp.status_code}).",
+                provider="ollama",
+            )
+
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise LLMProviderError(
+                f"Aislamiento GPU no verificable (/api/ps JSON inválido): {exc}",
+                provider="ollama",
+            ) from exc
+
+        self._validar_ps_payload(
+            data=data,
+            target_model=target_model,
+            exigir_modelo_presente=exigir_modelo_presente,
+        )
+
+    def _admitir_recursos_embedding(self) -> bool:
+        if self._resource_manager is None:
+            return False
+        try:
+            decision = self._resource_manager.evaluar_admision(seleccion_explicita=True)
+            return bool(decision.admitida)
+        except Exception:
+            return False
+
+    def _detener_y_revalidar_sync(
+        self,
+        *,
+        restaurar_disponible: bool = True,
+        ticket: Optional[Any] = None,
+    ) -> bool:
+        try:
+            limpio = self._server_manager.detener()
+            revalidado = self._server_manager.revalidar_limpieza_tras_detencion() if limpio else False
+            if limpio and revalidado and ticket is not None:
+                self._coordinator.confirmar_fin(ticket)
+            if limpio and revalidado and restaurar_disponible:
+                self._coordinator.marcar_disponible(
+                    "Unidad gestionada detenida, cgroup vacío y limpieza verificada tras drenaje."
+                )
+            elif not (limpio and revalidado):
+                if self._coordinator.esta_disponible():
+                    self._coordinator.marcar_degradado(
+                        "Limpieza de unidad gestionada incompleta o no revalidada tras drenaje."
+                    )
+            return bool(limpio and revalidado)
+        except Exception as exc:
+            if self._coordinator.esta_disponible():
+                self._coordinator.marcar_degradado(f"Error durante drenaje síncrono: {exc}")
+            return False
+
+    @staticmethod
+    def _extraer_vector_embedding(data: Any) -> Optional[list[float]]:
+        if not isinstance(data, dict):
+            return None
+        embeddings = data.get("embeddings")
+        if not isinstance(embeddings, list) or not embeddings:
+            return None
+        primero = embeddings[0]
+        if not isinstance(primero, list) or not primero:
+            return None
+        vector: list[float] = []
+        for valor in primero:
+            if isinstance(valor, bool) or not isinstance(valor, (int, float)) or not math.isfinite(valor):
+                return None
+            vector.append(float(valor))
+        return vector
+
+    def _ejecutar_embedding_con_cliente(
+        self,
+        client: httpx.Client,
+        *,
+        ticket: Any,
+        target_model: str,
+        payload: dict[str, Any],
+        req_timeout: float,
+    ) -> Optional[list[float]]:
+        self._coordinator.marcar_running(ticket, verificar_fin=True)
+        drenaje_necesario = True
+        violacion_gpu = False
+        motivo_drenaje = "Drenaje preventivo tras error o timeout en embedding de Ollama."
+        try:
+            resp = client.post("/api/embed", json=payload, timeout=req_timeout)
+            if resp.status_code >= 400:
+                self._coordinator.confirmar_fin(ticket)
+                drenaje_necesario = False
+                return None
+            try:
+                vector = self._extraer_vector_embedding(resp.json())
+            except Exception:
+                vector = None
+            try:
+                self._consultar_ps_sync(
+                    client,
+                    target_model,
+                    exigir_modelo_presente=True,
+                    timeout_s=min(req_timeout, 2.0),
+                )
+                self._server_manager.descubrir_runners()
+                self._server_manager.verificar_nvidia_smi_sin_procesos()
+            except Exception as exc:
+                violacion_gpu = (
+                    isinstance(exc, _ViolacionAislamientoGPUError)
+                    or self._server_manager.nvidia_telemetria_estado == "VIOLACION_GPU"
+                )
+                motivo_drenaje = (
+                    "Violación de aislamiento GPU detectada durante embedding."
+                    if violacion_gpu
+                    else f"Aislamiento GPU no verificable tras embedding en Ollama: {exc}"
+                )
+                return None
+            self._ultimo_ps_verificado = True
+            self._coordinator.confirmar_fin(ticket)
+            drenaje_necesario = False
+            return vector
+        except Exception as exc:
+            motivo_drenaje = f"Drenaje preventivo tras error o timeout en embedding de Ollama: {exc}"
+            return None
+        finally:
+            if drenaje_necesario:
+                self._ultimo_ps_verificado = False
+                self._coordinator.marcar_draining(ticket)
+                self._coordinator.marcar_degradado(motivo_drenaje)
+                self._detener_y_revalidar_sync(
+                    restaurar_disponible=not violacion_gpu,
+                    ticket=ticket,
+                )
+
+    def generar_embedding_sync(
+        self,
+        texto: str,
+        *,
+        model: str,
+        timeout: float = 5.0,
+        coordinator_timeout_s: float = 0.2,
+        http_client: Optional[httpx.Client] = None,
+    ) -> Optional[list[float]]:
+        """Calcula un embedding síncrono usando exclusivamente la unidad gestionada ya activa."""
+        if not isinstance(texto, str) or not texto:
+            return None
+        if not isinstance(model, str) or not model.strip():
+            return None
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return None
+        if (
+            isinstance(coordinator_timeout_s, bool)
+            or not isinstance(coordinator_timeout_s, (int, float))
+            or not math.isfinite(coordinator_timeout_s)
+            or coordinator_timeout_s < 0
+        ):
+            return None
+
+        target_model = model.strip()
+        req_timeout = float(timeout)
+        coord_timeout = float(coordinator_timeout_s)
+
+        if self._cerrando or not self._server_manager.modo_gestionado or not self._coordinator.esta_disponible():
+            return None
+        if self._server_manager.unit_name is None or not self._server_manager.aislamiento_verificado:
+            return None
+        if not self._admitir_recursos_embedding():
+            return None
+
+        with self._coordinator.slot_embedding(timeout=coord_timeout) as ticket:
+            if ticket is None or self._cerrando:
+                return None
+            if not self._server_manager.verificar_servidor_activo_sin_iniciar():
+                return None
+            try:
+                self._server_manager.verificar_nvidia_smi_sin_procesos()
+            except LLMProviderError:
+                if self._server_manager.nvidia_telemetria_estado == "VIOLACION_GPU":
+                    self._ultimo_ps_verificado = False
+                    self._coordinator.marcar_draining(ticket)
+                    self._coordinator.marcar_degradado(
+                        "Violación de aislamiento GPU detectada antes de iniciar embedding."
+                    )
+                    self._detener_y_revalidar_sync(restaurar_disponible=False)
+                return None
+            if self._cerrando or not self._admitir_recursos_embedding():
+                return None
+
+            payload: dict[str, Any] = {
+                "model": target_model,
+                "input": texto,
+                "keep_alive": self.keep_alive,
+                "options": {
+                    "num_gpu": 0,
+                    "num_thread": self._num_thread,
+                },
+            }
+            cliente_externo = http_client if http_client is not None else self._sync_external_client
+            if cliente_externo is not None:
+                return self._ejecutar_embedding_con_cliente(
+                    cliente_externo,
+                    ticket=ticket,
+                    target_model=target_model,
+                    payload=payload,
+                    req_timeout=req_timeout,
+                )
+            with httpx.Client(base_url=self._server_manager.base_url, timeout=req_timeout) as cliente_local:
+                return self._ejecutar_embedding_con_cliente(
+                    cliente_local,
+                    ticket=ticket,
+                    target_model=target_model,
+                    payload=payload,
+                    req_timeout=req_timeout,
+                )
 
     async def analizar_vision(
         self,
@@ -856,7 +1124,7 @@ class OllamaProvider(LLMProvider):
         """
         if self._server_manager.modo_gestionado:
             return self._coordinator.esta_disponible()
-        if not confirmacion_usuario:
+        if not confirmacion_usuario or self._coordinator.tiene_consumidor_activo():
             return False
 
         client = self._get_client()
@@ -898,7 +1166,7 @@ class OllamaProvider(LLMProvider):
         """Recuperación explícita desde DEGRADADO verificando limpieza real y ausencia de tareas/tickets."""
         if self._cerrando or self._tiene_operaciones_pendientes():
             return False
-        return await asyncio.to_thread(
+        return await ejecutar_en_hilo(
             self._server_manager.recuperar_desde_degradado,
             permitir_tras_violacion_gpu=confirmar_reintento_gpu,
             verificador_operaciones=lambda: not self._cerrando and not self._tiene_operaciones_pendientes(),
@@ -908,18 +1176,30 @@ class OllamaProvider(LLMProvider):
         """Alias explícito para revalidación y recuperación atómica del modo gestionado."""
         return await self.recuperar_modo_gestionado(confirmar_reintento_gpu=confirmar_reintento_gpu)
 
-    async def aclose(self) -> None:
-        """Cierre ordenado esperando arranques/drenajes pendientes, cliente HTTP y unidad."""
+    async def detener_gestionado(self, plazo: Optional[float] = None) -> bool:
+        """Sella el proveedor y espera las operaciones que todavía poseen la unidad."""
         self._cerrando = True
         while True:
             with self._ops_lock:
-                pendientes = list(
-                    self._operaciones_arranque | self._tareas_arranque | self._tareas_drenaje
-                )
+                pendientes = self._operaciones_arranque | self._tareas_arranque | self._tareas_drenaje
             if not pendientes:
                 break
-            await asyncio.gather(*pendientes, return_exceptions=True)
+            restante = None if plazo is None else max(0.0, plazo - time.monotonic())
+            _, activas = await asyncio.wait(pendientes, timeout=restante)
+            if activas:
+                return False
+        detenido = (await self._server_manager.aclose() if plazo is None
+                    else await self._server_manager.aclose(plazo=plazo))
+        return detenido and not self._coordinator.tiene_consumidor_activo()
+
+    async def cerrar_transporte(self) -> bool:
         if self._owned_client is not None and not self._owned_client.is_closed:
             await self._owned_client.aclose()
-            self._owned_client = None
-        await self._server_manager.aclose()
+        self._owned_client = None
+        return True
+
+    async def aclose(self, *, plazo: Optional[float] = None) -> bool:
+        detenido = await self.detener_gestionado(plazo)
+        if detenido:
+            await self.cerrar_transporte()
+        return detenido

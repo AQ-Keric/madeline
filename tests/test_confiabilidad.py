@@ -9,6 +9,8 @@ Verifica:
 6. Supresión total de muletillas de confirmación en mensajes de error.
 """
 
+import aislamiento_escritorio  # noqa: F401
+
 import json
 import os
 import sys

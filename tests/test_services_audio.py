@@ -1,7 +1,7 @@
 """Pruebas unitarias para el servicio services.audio y su compatibilidad en la fachada."""
 
-import subprocess
-import sys
+import aislamiento_escritorio
+
 import unittest
 from unittest import mock
 
@@ -200,20 +200,12 @@ class TestAislamientoProcesoLimpio(unittest.TestCase):
 
     def test_import_independiente_sin_madeline_server(self):
         """El subproceso no debe registrar madeline_server ni FastAPI en sys.modules."""
-        cmd = [
-            sys.executable,
-            "-c",
+        res = aislamiento_escritorio.ejecutar_python_protegido(
             "import sys, services.audio; "
             "assert 'madeline_server' not in sys.modules; "
             "assert 'fastapi' not in sys.modules; "
             "print('OK_CLEAN_IMPORT')",
-        ]
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
             timeout=5,
-            env={"PYTHONPATH": "server"},
         )
         self.assertEqual(res.returncode, 0, f"Error en import limpio: {res.stderr}")
         self.assertIn("OK_CLEAN_IMPORT", res.stdout)
