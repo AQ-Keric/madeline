@@ -95,19 +95,34 @@ _EXTENSIONES_EJECUTABLES: frozenset[str] = frozenset({
     ".command",
 })
 
+_EXTENSIONES_TEMPORALES_DESCARGA: frozenset[str] = frozenset({
+    ".part",
+    ".crdownload",
+    ".tmp",
+    ".download",
+})
+
 _MAPA_CATEGORIAS: dict[str, frozenset[str]] = {
-    "documentos": frozenset({".pdf", ".doc", ".docx", ".odt", ".txt", ".md", ".rtf", ".xls", ".xlsx", ".ods", ".csv", ".ppt", ".pptx", ".odp", ".epub"}),
-    "imagenes": frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".tif", ".avif", ".heic"}),
+    "pdfs": frozenset({".pdf"}),
+    "documentos": frozenset({".pdf", ".doc", ".docx", ".odt", ".txt", ".md", ".rtf", ".xls", ".xlsx", ".ods", ".csv", ".ppt", ".pptx", ".odp", ".epub", ".log"}),
+    "imagenes": frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".tif", ".avif", ".heic", ".jfif"}),
     "videos": frozenset({".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".wmv", ".m4v"}),
     "musica": frozenset({".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma"}),
     "audio": frozenset({".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma"}),
-    "comprimidos": frozenset({".zip", ".tar", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar"}),
-    "codigo": frozenset({".py", ".js", ".ts", ".mjs", ".cjs", ".json", ".yaml", ".yml", ".toml", ".html", ".css", ".rs", ".go", ".c", ".cpp", ".h", ".java", ".dart", ".sql", ".sh"}),
-    "instaladores": frozenset({".appimage", ".deb", ".rpm", ".pkg", ".flatpakref", ".msi", ".exe", ".run"}),
+    "comprimidos": frozenset({".zip", ".tar", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".tgz"}),
+    "instaladores": frozenset({".appimage", ".deb", ".rpm", ".pkg", ".flatpakref", ".msi", ".exe", ".run", ".apk"}),
+    "minecraft": frozenset({".jar", ".litematic", ".schem", ".schematic", ".mrpack", ".mcpack", ".mcworld"}),
+    "emulacion": frozenset({".cia", ".3dsx", ".cxi", ".cci", ".nds", ".gba", ".gbc", ".gb", ".sfc", ".smc", ".nes", ".n64", ".z64", ".chd", ".cue", ".wbfs", ".xci", ".nsp"}),
+    "isos": frozenset({".iso", ".img"}),
+    "codigo": frozenset({".py", ".js", ".ts", ".mjs", ".cjs", ".json", ".yaml", ".yml", ".toml", ".html", ".css", ".rs", ".go", ".c", ".cpp", ".h", ".java", ".dart", ".sql", ".sh", ".ino", ".xml", ".r", ".hbs", ".mdj", ".fzz"}),
+    "torrents": frozenset({".torrent"}),
+    "fuentes": frozenset({".ttf", ".otf", ".woff", ".woff2"}),
+    "otros": frozenset(),
 }
 
 _NOMBRES_CARPETA_CATEGORIA: dict[str, frozenset[str]] = {
-    "documentos": frozenset({"documentos", "documento", "docs", "documents"}),
+    "pdfs": frozenset({"pdfs", "pdf"}),
+    "documentos": frozenset({"documentos", "documento", "docs", "documents", "pdfs", "pdf"}),
     "imagenes": frozenset({"imagenes", "imagen", "images", "fotos", "pictures"}),
     "videos": frozenset({"videos", "video", "peliculas"}),
     "musica": frozenset({"musica", "audio", "audios", "music"}),
@@ -115,7 +130,18 @@ _NOMBRES_CARPETA_CATEGORIA: dict[str, frozenset[str]] = {
     "comprimidos": frozenset({"comprimidos", "comprimido", "archivos comprimidos", "zips", "archives"}),
     "codigo": frozenset({"codigo", "code", "scripts", "proyectos"}),
     "instaladores": frozenset({"instaladores", "instalador", "installers", "programas", "paquetes"}),
+    "minecraft": frozenset({"minecraft", "mc"}),
+    "emulacion": frozenset({"emulacion", "roms", "emuladores"}),
+    "isos": frozenset({"isos", "iso", "imagenes disco"}),
+    "torrents": frozenset({"torrents", "torrent"}),
+    "fuentes": frozenset({"fuentes", "fonts", "tipografias"}),
+    "otros": frozenset({"otros", "otro", "varios", "misc"}),
 }
+
+_TODAS_EXTENSIONES_CATEGORIZADAS: frozenset[str] = frozenset().union(*_MAPA_CATEGORIAS.values())
+_CARPETAS_CATEGORIAS_CONOCIDAS_NO_OTROS: frozenset[str] = frozenset().union(
+    *(v for k, v in _NOMBRES_CARPETA_CATEGORIA.items() if k != "otros")
+)
 
 
 def _normalizar_texto(texto: str) -> str:
@@ -348,6 +374,11 @@ def _coincide_categoria(
         if parte_norm == categoria_norm or parte_norm in nombres_carpeta:
             return True
 
+    if categoria_norm == "otros":
+        if any(_normalizar_texto(p) in _CARPETAS_CATEGORIAS_CONOCIDAS_NO_OTROS for p in rel_parent_parts):
+            return False
+        return archivo.suffix.lower() not in _TODAS_EXTENSIONES_CATEGORIZADAS
+
     if extensiones is not None and archivo.suffix.lower() in extensiones:
         return True
     return False
@@ -456,7 +487,7 @@ def buscar_archivos_recientes(
                     break
 
                 cand = actual / nombre
-                if cand.is_symlink() or es_ruta_sensible(cand):
+                if cand.is_symlink() or es_ruta_sensible(cand) or cand.suffix.lower() in _EXTENSIONES_TEMPORALES_DESCARGA:
                     continue
                 try:
                     resuelta = cand.resolve(strict=True)

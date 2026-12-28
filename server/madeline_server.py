@@ -3670,7 +3670,11 @@ def _construir_catalogo_tools() -> CatalogoTools:
                     "consulta": {"type": "string", "description": "Texto a buscar en el nombre del archivo."},
                     "categoria": {
                         "type": "string",
-                        "enum": ["documentos", "imagenes", "videos", "musica", "audio", "comprimidos", "codigo", "instaladores"],
+                        "enum": [
+                            "pdfs", "documentos", "imagenes", "videos", "musica", "audio",
+                            "comprimidos", "instaladores", "minecraft", "emulacion",
+                            "isos", "codigo", "torrents", "fuentes", "otros",
+                        ],
                         "description": "Categoría o subcarpeta por tipo de archivo.",
                     },
                     "extension": {"type": "string", "description": "Extensión de archivo (p. ej. pdf, png)."},
@@ -5226,8 +5230,15 @@ PATRONES_TEMAS = {
 
 TEMAS_TOOLS_CATALOGO = {
     "archivos": (
-        ("archivo", "archivos", "descarga", "descargas", "pdf", "documento",
-         "documentos", "mover archivo", "deshacer", "deshaz"),
+        (
+            "archivo", "archivos", "descarga", "descargas", "pdf", "pdfs",
+            "documento", "documentos", "mover archivo", "deshacer", "deshaz",
+            "zip", "zips", "rar", "imagen", "imagenes", "foto", "fotos",
+            "video", "videos", "audio", "instalador", "instaladores", "apk",
+            "iso", "isos", "emulacion", "minecraft", "mod", "mods",
+            "torrent", "torrents", "fuente", "fuentes", "carpeta", "carpetas",
+            "baje", "descargue",
+        ),
         ("buscar_archivos_recientes", "abrir_archivo", "mover_archivo",
          "deshacer_movimiento_archivo"),
     ),

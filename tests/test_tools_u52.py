@@ -747,6 +747,105 @@ class TestArchivosService(unittest.TestCase):
         self.assertFalse(dest.exists())
         self.assertEqual(orig.read_text(encoding="utf-8"), "contenido fallback")
 
+    def test_categorias_descargas_y_exclusion_temporales(self):
+        # Subcarpetas y extensiones de las nuevas categorías
+        (self.raiz / "PDFs").mkdir()
+        pdf_en_sub = self.raiz / "PDFs" / "guia.pdf"
+        pdf_en_sub.write_text("pdf", encoding="utf-8")
+
+        (self.raiz / "Documentos").mkdir()
+        doc_xyz = self.raiz / "Documentos" / "informe_final.xyz"
+        doc_xyz.write_text("doc", encoding="utf-8")
+
+        (self.raiz / "Otros").mkdir()
+        en_otros = self.raiz / "Otros" / "nota_rara.binx"
+        en_otros.write_text("otros", encoding="utf-8")
+
+        suelto_desc = self.raiz / "suelto.zzz"
+        suelto_desc.write_text("suelto", encoding="utf-8")
+
+        png_suelto = self.raiz / "foto.png"
+        png_suelto.write_bytes(b"png")
+
+        # Extensiones nuevas por categoría
+        por_categoria = {
+            "pdfs": ["guia.pdf"],
+            "documentos": ["guia.pdf", "informe_final.xyz", "app.log"],
+            "imagenes": ["foto.png", "captura.jfif"],
+            "comprimidos": ["pack.tgz"],
+            "instaladores": ["app.apk"],
+            "minecraft": ["mapa.litematic", "shader.mcpack"],
+            "emulacion": ["juego.cia", "rom.gba"],
+            "isos": ["linux.iso", "disco.img"],
+            "codigo": ["sketch.ino", "config.xml", "analisis.r", "tpl.hbs", "diag.mdj", "pcb.fzz"],
+            "torrents": ["ubuntu.torrent"],
+            "fuentes": ["inter.woff2"],
+        }
+
+        for nombre in (
+            "app.log", "captura.jfif", "pack.tgz", "app.apk",
+            "mapa.litematic", "shader.mcpack", "juego.cia", "rom.gba",
+            "linux.iso", "disco.img", "sketch.ino", "config.xml",
+            "analisis.r", "tpl.hbs", "diag.mdj", "pcb.fzz",
+            "ubuntu.torrent", "inter.woff2",
+        ):
+            (self.raiz / nombre).write_text("x", encoding="utf-8")
+
+        # Subcarpetas por categoría (sin extensión conocida)
+        (self.raiz / "Minecraft").mkdir()
+        (self.raiz / "Minecraft" / "notas_mc.dat").write_text("mc", encoding="utf-8")
+        (self.raiz / "ROMs").mkdir()
+        (self.raiz / "ROMs" / "save_emu.dat").write_text("emu", encoding="utf-8")
+        (self.raiz / "Fuentes").mkdir()
+        (self.raiz / "Fuentes" / "licencia.dat").write_text("font", encoding="utf-8")
+
+        por_categoria["minecraft"].append("notas_mc.dat")
+        por_categoria["emulacion"].append("save_emu.dat")
+        por_categoria["fuentes"].append("licencia.dat")
+
+        for categoria, esperados in por_categoria.items():
+            with self.subTest(categoria=categoria):
+                res = archivos.buscar_archivos_recientes(categoria=categoria, limite=10, raices=[self.raiz])
+                self.assertTrue(res.ok)
+                encontrados = {a["nombre"] for a in res.evidencia["archivos"]}
+                self.assertTrue(set(esperados) <= encontrados, f"{categoria}: {encontrados}")
+
+        # Categoría "otros" incluye Otros/ y sueltos desconocidos, pero excluye Documentos/ y .png
+        res_otros = archivos.buscar_archivos_recientes(categoria="otros", limite=10, raices=[self.raiz])
+        self.assertTrue(res_otros.ok)
+        nombres_otros = {a["nombre"] for a in res_otros.evidencia["archivos"]}
+        self.assertIn("nota_rara.binx", nombres_otros)
+        self.assertIn("suelto.zzz", nombres_otros)
+        self.assertNotIn("informe_final.xyz", nombres_otros)
+        self.assertNotIn("foto.png", nombres_otros)
+
+        # Exclusión de temporales de navegador (incl. doble extensión y mayúsculas)
+        temporales = (
+            "bajada.part",
+            "archivo.zip.part",
+            "MAYUS.PART",
+            "curso.crdownload",
+            "temp.tmp",
+            "otro.download",
+        )
+        for nombre_tmp in temporales:
+            (self.raiz / nombre_tmp).write_text("parcial", encoding="utf-8")
+
+        res_sin = archivos.buscar_archivos_recientes(limite=10, raices=[self.raiz])
+        self.assertTrue(res_sin.ok)
+        self.assertTrue(
+            set(temporales).isdisjoint({a["nombre"] for a in res_sin.evidencia["archivos"]})
+        )
+
+        res_cons = archivos.buscar_archivos_recientes(consulta="archivo.zip", raices=[self.raiz])
+        self.assertEqual(res_cons.evidencia["archivos"], [])
+
+        res_ext = archivos.buscar_archivos_recientes(extension="part", raices=[self.raiz])
+        self.assertEqual(res_ext.evidencia["archivos"], [])
+
+        res_ext_cr = archivos.buscar_archivos_recientes(extension="crdownload", raices=[self.raiz])
+        self.assertEqual(res_ext_cr.evidencia["archivos"], [])
+
 
 class TestContextoEscritorio(unittest.TestCase):
     def test_ventana_y_portapapeles_texto_truncado_y_shell_false(self):
@@ -870,6 +969,44 @@ class TestEstadoSistemaYCatalogo48(unittest.TestCase):
             "cuéntame un chiste",
         ):
             self.assertEqual(nombres(frase), set())
+
+    def test_enum_categorias_y_frases_naturales_archivos(self):
+        spec = ms.catalogo_tools.obtener("buscar_archivos_recientes")
+        enum_actual = spec.parametros_schema["properties"]["categoria"]["enum"]
+        self.assertEqual(
+            enum_actual,
+            [
+                "pdfs", "documentos", "imagenes", "videos", "musica", "audio",
+                "comprimidos", "instaladores", "minecraft", "emulacion",
+                "isos", "codigo", "torrents", "fuentes", "otros",
+            ],
+        )
+
+        def nombres(texto):
+            return {t["function"]["name"] for t in ms.tools_necesarias(texto)}
+
+        tools_archivos = {
+            "buscar_archivos_recientes",
+            "abrir_archivo",
+            "mover_archivo",
+            "deshacer_movimiento_archivo",
+        }
+        for frase in (
+            "busca el zip que bajé",
+            "¿qué descargué hoy en emulación?",
+            "abre el instalador apk",
+            "busca la iso",
+            "busca el mod de minecraft",
+            "busca el torrent",
+            "abre la carpeta de fotos",
+            "busca esa fuente",
+        ):
+            with self.subTest(frase=frase):
+                self.assertTrue(tools_archivos <= nombres(frase), nombres(frase))
+
+        self.assertEqual(nombres("¿qué es una iso?"), set())
+        self.assertEqual(nombres("¿cómo abro un archivo zip?"), {"buscar_en_web"})
+        self.assertEqual(nombres("no abras el instalador"), {"buscar_en_web"})
 
 
 if __name__ == "__main__":
