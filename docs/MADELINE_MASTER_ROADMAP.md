@@ -1,9 +1,9 @@
 # MADELINE MASTER ROADMAP
 
 **Estado del documento:** Referencia oficial y permanente de desarrollo  
-**Rama y commit base del repositorio:** `main` @ `9819dae6b9d626a41466323269e08fe56c985509` (Stage 4 cerrado y publicado en `origin/main`; `U-5.1` completada localmente con `767/767 OK` en `bwrap`, auditoría `RESUELTO` y E2E real `3/3 OK`, lista para publicación en `origin/main`)
-**Etapa actual:** `Stage 5 — Sistema agéntico` (`U-5.1` cerrada y validada E2E localmente; lista para publicación en `origin/main`; Stage 4 cerrado y publicado en `origin/main` @ `9819dae6b9d626a41466323269e08fe56c985509`)
-**Siguiente unidad prevista:** `Stage 5 — U-5.2`
+**Rama y commit base del repositorio:** `main` @ `d3a5a987c53a7ccf46ed3bffae52e512eb96a8bf` (Stage 4 cerrado y publicado en `origin/main` @ `9819dae6b9d626a41466323269e08fe56c985509`; `U-5.1` publicada en `origin/main` en `81c5021` y `d3a5a98`; `U-5.2` con cierre técnico validado: `785/785 OK` en `bwrap`, `18` pruebas nuevas en `tests/test_tools_u52.py`, `3/3` auditorías independientes `RESUELTO`, lista para publicación)
+**Etapa actual:** `Stage 5 — Sistema agéntico` (`U-5.1` publicada en `origin/main` en `81c5021` y `d3a5a98`; `U-5.2` con cierre técnico validado localmente y lista para publicación; Stage 4 cerrado y publicado en `origin/main` @ `9819dae6b9d626a41466323269e08fe56c985509`)
+**Siguiente unidad prevista:** `Stage 5 — U-5.3`
 
 ---
 
@@ -241,13 +241,17 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 
 | Unidad | Descripción | Estado |
 |---|---|---|
-| `U-5.1` | Proveedor `GeminiProvider` (texto, visión nativa y base para tool calling, con perfiles `FAST`, `AGENT` y `VISION`, manteniendo Groq Whisper para STT, `server/services/tts.py` para TTS y Ollama solo explícito CPU-only sin fallback automático). | Cerrada y validada E2E localmente (`767/767 OK` en `bwrap`, `27` pruebas en `tests/test_services_gemini.py`, auditorías independientes `RESUELTO`; sonda E2E real `3/3 OK`, `0` reintentos: `FAST` `gemini-3.5-flash-lite` `1543.9 ms`, `AGENT` `gemini-helium` `1511.2 ms` con `thinkingConfig: LOW` + `functionCall`, `VISION` `gemini-3.5-flash-lite` `1576.3 ms`; lista para commit/push) |
-| `U-5.2` | Catálogo formal de herramientas, contratos tipados, permisos (`F-01`) y primeras herramientas útiles de PC (archivos/descargas recientes, apertura segura, estado del sistema). | Pendiente |
+| `U-5.1` | Proveedor `GeminiProvider` (texto, visión nativa y base para tool calling, con perfiles `FAST`, `AGENT` y `VISION`, manteniendo Groq Whisper para STT, `server/services/tts.py` para TTS y Ollama solo explícito CPU-only sin fallback automático). | Publicada en `origin/main` (`81c5021`, `d3a5a98`; `767/767 OK` en `bwrap`, `27` pruebas en `tests/test_services_gemini.py`, auditorías independientes `RESUELTO`; sonda E2E real `3/3 OK`, `0` reintentos: `FAST` `gemini-3.5-flash-lite` `1543.9 ms`, `AGENT` `gemini-helium` `1511.2 ms` con `thinkingConfig: LOW` + `functionCall`, `VISION` `gemini-3.5-flash-lite` `1576.3 ms`) |
+| `U-5.2` | Catálogo formal de herramientas, contratos tipados, permisos (`F-01`) y primeras herramientas útiles de PC (archivos/descargas recientes, apertura segura, estado del sistema). | Cierre técnico validado (`785/785 OK` en `bwrap`, `18` pruebas nuevas en `tests/test_tools_u52.py`, `3/3` auditorías independientes `RESUELTO`: `madeline-arquitectura`, `madeline-seguridad`, `madeline-auditoria`; lista para publicación) |
 | `U-5.3` | Planificador y bucle agéntico acotado (tope de pasos/tokens/tiempo, evaluación objetiva de `Resultado`, replanificación, separación `respuesta_voz` vs. `detalle` y freno ante `ResourceManager` en modo `JUEGO`). | Pendiente |
 | `U-5.4` | Integración de `ytm-rs` (control completo de música por ánimo, artista, género, tema o playlist vía MPRIS + API local/IPC). | Pendiente |
 | `U-5.5` | Integración E2E de Stage 5 y cierre documental. | Pendiente |
 
 > **Nota técnica para `U-5.3`:** verificar preservación de `thoughtSignature` en el bucle multi-turno con `functionCall`/`functionResponse`.
+>
+> **Notas operativas de `U-5.2`:**
+> - **Política `router_local` preservada:** se mantiene la ejecución directa de `cerrar_aplicacion`/`cerrar_todo` en `router_local` por compatibilidad con tests existentes; la compuerta `F-01` unificada rige en HTTP `/deck/accion`, `response.tool_calls` (con `break` inmediato en multitool), `abrir_archivo` ejecutable y `procesar_repeticion_accion`.
+> - **Configuración fail-closed en `.env` local:** el uso real de herramientas de archivos/`wl-paste`/`xdg-open` requiere configurar `MADELINE_RUTA_DESCARGAS` y/o `MADELINE_RUTAS_ARCHIVOS` en `.env`.
 
 ### Stage 6 — Control del entorno
 - Automatización real del navegador (motor dedicado y sesión controlada, más allá de scraping HTTP y apertura de pestañas).
