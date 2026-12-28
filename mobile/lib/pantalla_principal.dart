@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
@@ -55,6 +56,8 @@ class _PantallaPrincipalState extends State<PantallaPrincipal> with WidgetsBindi
   // a ella y cada pocos segundos mientras está abierta.
   Timer? _timerBandeja;
   bool _revisandoBandeja = false;
+  int _generacionAudio = 0;
+  File? _archivoAudioActual;
 
   @override
   void initState() {
@@ -102,7 +105,11 @@ class _PantallaPrincipalState extends State<PantallaPrincipal> with WidgetsBindi
     WidgetsBinding.instance.removeObserver(this);
     _timerBandeja?.cancel();
     _grabadora.dispose();
+    _invalidarAudioActual();
+    final archivo = _archivoAudioActual;
+    _archivoAudioActual = null;
     _reproductor.dispose();
+    unawaited(_borrarArchivoAudio(archivo));
     _texto.dispose();
     _scroll.dispose();
     super.dispose();
@@ -144,6 +151,7 @@ class _PantallaPrincipalState extends State<PantallaPrincipal> with WidgetsBindi
       return;
     }
     HapticFeedback.mediumImpact();
+    _invalidarAudioActual();
     await _reproductor.stop();
     setState(() => _grabando = true);
   }
@@ -206,13 +214,61 @@ class _PantallaPrincipalState extends State<PantallaPrincipal> with WidgetsBindi
     _agregar(mensaje);
 
     if (datos['audio_path'] != null) {
-      final url = '${_conexion.base}${datos['audio_path']}?t=${DateTime.now().millisecondsSinceEpoch}';
-      _reproductor.play(UrlSource(url)).catchError((_) {});
+      _reproducirAudio(datos['audio_path'].toString());
     }
     if (datos['image_path'] != null) {
       // El servidor borra la captura apenas se descarga: se baja una
       // vez y se usa para mostrar y guardar.
       _bajarCaptura(datos['image_path'].toString(), mensaje);
+    }
+  }
+
+  void _invalidarAudioActual() {
+    _generacionAudio++;
+  }
+
+  Future<void> _borrarArchivoAudio(File? archivo) async {
+    if (archivo == null) return;
+    try {
+      if (await archivo.exists()) await archivo.delete();
+    } catch (_) {}
+  }
+
+  Future<void> _reproducirAudio(String ruta) async {
+    final generacion = ++_generacionAudio;
+    File? nuevoArchivo;
+    try {
+      final r = await _conexion.descargar(ruta);
+      if (!mounted || generacion != _generacionAudio || r.statusCode != 200) return;
+
+      final dir = await getTemporaryDirectory();
+      if (!mounted || generacion != _generacionAudio) return;
+
+      nuevoArchivo = File('${dir.path}/madeline_respuesta_$generacion.mp3');
+      await nuevoArchivo.writeAsBytes(r.bodyBytes, flush: true);
+      if (!mounted || generacion != _generacionAudio) {
+        unawaited(_borrarArchivoAudio(nuevoArchivo));
+        return;
+      }
+
+      await _reproductor.stop();
+      if (!mounted || generacion != _generacionAudio) {
+        unawaited(_borrarArchivoAudio(nuevoArchivo));
+        return;
+      }
+
+      final anterior = _archivoAudioActual;
+      _archivoAudioActual = nuevoArchivo;
+      unawaited(_borrarArchivoAudio(anterior));
+
+      await _reproductor.play(DeviceFileSource(nuevoArchivo.path));
+    } catch (_) {
+      if (nuevoArchivo != null) {
+        if (identical(_archivoAudioActual, nuevoArchivo)) {
+          _archivoAudioActual = null;
+        }
+        unawaited(_borrarArchivoAudio(nuevoArchivo));
+      }
     }
   }
 

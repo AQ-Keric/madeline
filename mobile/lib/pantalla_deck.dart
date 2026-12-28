@@ -87,10 +87,34 @@ class _PantallaDeckState extends State<PantallaDeck> {
 
   /// Ejecuta la tecla. Devuelve true si el PC dijo que salió bien.
   Future<bool> _ejecutar(Tecla t) async {
-    if (t.confirmar != null && !await _confirmar(t.confirmar!)) return false;
+    Map<String, dynamic> leerDatos(List<int> bytes) {
+      try {
+        final dec = jsonDecode(utf8.decode(bytes));
+        if (dec is Map<String, dynamic>) return dec;
+      } catch (_) {}
+      return {};
+    }
+
     try {
-      final r = await _conexion.deckAccion(t.tool, t.args);
-      final datos = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+      var r = await _conexion.deckAccion(t.tool, t.args);
+      var datos = leerDatos(r.bodyBytes);
+      if (r.statusCode == 409 &&
+          datos['requiere_confirmacion'] == true &&
+          datos['confirmacion_id'] is String) {
+        final pregunta = t.confirmar ??
+            datos['mensaje_confirmacion']?.toString() ??
+            '¿Confirmas esta acción?';
+        if (!mounted) return false;
+        if (!await _confirmar(pregunta)) return false;
+        if (!mounted) return false;
+        r = await _conexion.deckAccion(
+          t.tool,
+          t.args,
+          datos['confirmacion_id'] as String,
+        );
+        datos = leerDatos(r.bodyBytes);
+      }
+      if (!mounted) return false;
       if (r.statusCode != 200) {
         _avisar(datos['detail']?.toString() ?? 'El PC respondió con error ${r.statusCode}.');
         return false;

@@ -183,13 +183,22 @@ class Conexion {
 
   Future<Map<String, dynamic>?> deckEstado() => _getJson('/deck/estado');
 
-  Future<http.Response> deckAccion(String tool, [Map<String, dynamic> args = const {}]) => _conReintento(() => http
-      .post(
-        Uri.parse('$base/deck/accion'),
-        headers: {'Content-Type': 'application/json', ...cabeceras},
-        body: jsonEncode({'tool': tool, 'args': args}),
-      )
-      .timeout(const Duration(seconds: 30)));
+  Future<http.Response> deckAccion(
+    String tool, [
+    Map<String, dynamic> args = const {},
+    String? confirmacionId,
+  ]) =>
+      _conReintento(() => http
+          .post(
+            Uri.parse('$base/deck/accion'),
+            headers: {'Content-Type': 'application/json', ...cabeceras},
+            body: jsonEncode({
+              'tool': tool,
+              'args': args,
+              if (confirmacionId != null) 'confirmacion_id': confirmacionId,
+            }),
+          )
+          .timeout(const Duration(seconds: 30)));
 
   // ------------------------------------------------------------
   // Teclado RGB (Pegasum KAI 65% y perfiles)
