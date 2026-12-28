@@ -306,6 +306,17 @@ class TestServicesScreen(unittest.TestCase):
             self.assertEqual(res.estado, EstadoResultado.FAILURE)
             self.assertIn("Falló el módulo de captura", res.mensaje)
 
+    def test_ruta_captura_y_envio_rechazan_ids_invalidos(self):
+        invalidos = ("abc", "../etc/passwd", "0123456789AB", "0123456789abc", "", None)
+        with mock.patch.object(os.path, "exists") as m_exists, \
+             mock.patch.object(os, "replace") as m_replace:
+            for cid in invalidos:
+                with self.subTest(captura_id=cid):
+                    self.assertIsNone(screen.ruta_captura_disponible(cid))
+                    self.assertIsNone(screen.enviar_captura_al_telefono(cid))
+            m_exists.assert_not_called()
+            m_replace.assert_not_called()
+
 
 class TestImportacionesAisladasSubprocesos(unittest.TestCase):
     """Verifica que cada router y módulo se pueda importar en subprocesos limpios sin importar la fachada."""
@@ -440,3 +451,9 @@ class TestContratosHttpEndpointsSistema(unittest.TestCase):
         self.assertEqual(r.status_code, 404)
         r2 = self.client.get("/captura/..%2F..%2Fetc%2Fpasswd")
         self.assertEqual(r2.status_code, 404)
+
+    def test_get_captura_id_invalido_no_invoca_os_remove(self):
+        with mock.patch.object(os, "remove") as m_remove:
+            self.assertEqual(self.client.get("/captura/invalido").status_code, 404)
+            self.assertEqual(self.client.get("/captura/..%2F..%2Fetc%2Fpasswd").status_code, 404)
+        m_remove.assert_not_called()

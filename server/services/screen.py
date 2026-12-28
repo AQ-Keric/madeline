@@ -19,6 +19,8 @@ PATRON_ID_CAPTURA = re.compile(r"^[0-9a-f]{12}$")
 
 def ruta_captura_disponible(captura_id: str) -> Optional[str]:
     """Devuelve la ruta en el sistema de la captura con ese ID, priorizando JPEG."""
+    if not isinstance(captura_id, str) or not PATRON_ID_CAPTURA.fullmatch(captura_id):
+        return None
     ruta_jpg = f"/tmp/captura_madeline_{captura_id}.jpg"
     ruta_png = f"/tmp/captura_madeline_{captura_id}.png"
 
@@ -121,6 +123,8 @@ def enviar_captura_al_telefono(
     _resolver: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Optional[str]:
     """Deja la captura en la bandeja para que la app móvil la descargue."""
+    if not isinstance(captura_id, str) or not PATRON_ID_CAPTURA.fullmatch(captura_id):
+        return None
     resolver = _resolver or ruta_captura_disponible
     ruta = resolver(captura_id)
     if not ruta:

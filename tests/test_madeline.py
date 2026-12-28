@@ -590,10 +590,80 @@ class TestToken(unittest.TestCase):
         r = self.cliente.get("/", headers={"X-Madeline-Token": "secreto"})
         self.assertEqual(r.status_code, 200)
 
-    def test_capturas_y_audios_no_piden_token(self):
-        # 404 (no existe), no 401: pasó el control de token.
-        self.assertEqual(self.cliente.get("/captura/noexiste").status_code, 404)
-        self.assertEqual(self.cliente.get("/audios/noexiste.mp3").status_code, 404)
+    def test_captura_y_audios_requieren_token_y_validan_nombre(self):
+        import tempfile
+
+        nombre_valido = "respuesta_madeline_0123456789ab.mp3"
+        contenido_mp3 = b"ID3dummy_mp3_data"
+        with tempfile.TemporaryDirectory() as carpeta_audios, \
+             mock.patch.object(j, "CARPETA_AUDIOS", carpeta_audios):
+            ruta_mp3 = os.path.join(carpeta_audios, nombre_valido)
+            with open(ruta_mp3, "wb") as f:
+                f.write(contenido_mp3)
+
+            self.assertEqual(self.cliente.get("/captura/0123456789ab").status_code, 401)
+            self.assertEqual(self.cliente.get(f"/audios/{nombre_valido}").status_code, 401)
+
+            cabeceras = {"X-Madeline-Token": "secreto"}
+            self.assertEqual(
+                self.cliente.get("/captura/0123456789ab", headers=cabeceras).status_code,
+                404,
+            )
+            r_audio = self.cliente.get(f"/audios/{nombre_valido}", headers=cabeceras)
+            self.assertEqual(r_audio.status_code, 200)
+            self.assertEqual(r_audio.headers.get("content-type"), "audio/mpeg")
+            self.assertEqual(r_audio.content, contenido_mp3)
+
+            self.assertEqual(
+                self.cliente.get("/audios/otro.mp3", headers=cabeceras).status_code,
+                404,
+            )
+            self.assertEqual(
+                self.cliente.get("/audios/..%2F..%2Fetc%2Fpasswd", headers=cabeceras).status_code,
+                404,
+            )
+
+    def test_fail_closed_sin_token_rechaza_remoto_y_permite_loopback(self):
+        import tempfile
+        from fastapi.testclient import TestClient
+
+        nombre_valido = "respuesta_madeline_0123456789ab.mp3"
+        nombre_ausente = "respuesta_madeline_abcdef012345.mp3"
+        with tempfile.TemporaryDirectory() as carpeta_audios, \
+             mock.patch.object(j, "CARPETA_AUDIOS", carpeta_audios), \
+             mock.patch.object(j, "MADELINE_TOKEN", ""):
+            with open(os.path.join(carpeta_audios, nombre_valido), "wb") as f:
+                f.write(b"ID3loopback")
+
+            remoto = TestClient(j.app)
+            self.assertEqual(remoto.get("/").status_code, 403)
+            self.assertEqual(remoto.post("/deck/accion", json={"tool": "tomar_captura", "args": {}}).status_code, 403)
+            self.assertEqual(remoto.get("/captura/0123456789ab").status_code, 403)
+            self.assertEqual(remoto.get("/bandeja").status_code, 403)
+            self.assertEqual(remoto.get(f"/audios/{nombre_valido}").status_code, 403)
+
+            local_v4 = TestClient(j.app, client=("127.0.0.1", 50000))
+            self.assertEqual(local_v4.get("/").status_code, 200)
+            self.assertEqual(local_v4.get("/captura/0123456789ab").status_code, 404)
+            self.assertEqual(local_v4.get(f"/audios/{nombre_ausente}").status_code, 404)
+            self.assertEqual(local_v4.get(f"/audios/{nombre_valido}").status_code, 200)
+
+            local_v6 = TestClient(j.app, client=("::1", 50000))
+            self.assertEqual(local_v6.get("/").status_code, 200)
+            self.assertEqual(local_v6.get("/captura/0123456789ab").status_code, 404)
+            self.assertEqual(local_v6.get(f"/audios/{nombre_ausente}").status_code, 404)
+            self.assertEqual(local_v6.get(f"/audios/{nombre_valido}").status_code, 200)
+
+    def test_resolver_host_servidor(self):
+        with mock.patch.dict(os.environ, {"MADELINE_HOST": "0.0.0.0"}):
+            self.assertEqual(j.resolver_host_servidor(token="", host_config="0.0.0.0"), "127.0.0.1")
+            self.assertEqual(j.resolver_host_servidor(token="", host_config=None), "127.0.0.1")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MADELINE_HOST", None)
+            self.assertEqual(j.resolver_host_servidor(token="secreto"), "0.0.0.0")
+        with mock.patch.dict(os.environ, {"MADELINE_HOST": "192.168.1.10"}):
+            self.assertEqual(j.resolver_host_servidor(token="secreto"), "192.168.1.10")
+        self.assertEqual(j.resolver_host_servidor(token="secreto", host_config="192.168.1.10"), "192.168.1.10")
 
     def test_desde_el_mismo_pc_no_pide_token(self):
         from fastapi.testclient import TestClient
@@ -678,7 +748,7 @@ class TestBandeja(unittest.TestCase):
                        mock.patch.object(j, "MADELINE_TOKEN", "")):
             parche.start()
             self.addCleanup(parche.stop)
-        self.cliente = TestClient(j.app)
+        self.cliente = TestClient(j.app, client=("127.0.0.1", 50000))
 
     def test_captura_del_pc_llega_una_vez_al_celular(self):
         captura = "/tmp/captura_madeline_0123456789ab.jpg"
@@ -703,6 +773,10 @@ class TestDeck(unittest.TestCase):
     def setUp(self):
         from routers import deck as router_deck
 
+        self.router_deck = router_deck
+        router_deck.limpiar_confirmaciones_deck()
+        self.addCleanup(router_deck.limpiar_confirmaciones_deck)
+
         self.acciones = {
             nombre: mock.Mock(return_value="ok")
             for nombre in j.DECK_ACCIONES
@@ -718,26 +792,117 @@ class TestDeck(unittest.TestCase):
         parche = mock.patch.object(j, "MADELINE_TOKEN", "")
         parche.start()
         self.addCleanup(parche.stop)
-        self.cliente = TestClient(j.app)
+        self.cliente = TestClient(j.app, client=("127.0.0.1", 50000))
 
-    def accion(self, tool, **args):
-        return self.cliente.post("/deck/accion", json={"tool": tool, "args": args})
+    def accion(self, tool, confirmacion_id=None, **args):
+        payload = {"tool": tool, "args": args}
+        if confirmacion_id is not None:
+            payload["confirmacion_id"] = confirmacion_id
+        return self.cliente.post("/deck/accion", json=payload)
 
     def test_boton_ejecuta_la_tool_sin_groq(self):
         casos = (
             ("control_multimedia", {"accion": "siguiente"}),
             ("abrir_aplicacion", {"app_name": "discord"}),
-            ("cerrar_aplicacion", {"app_name": "discord"}),
-            ("cerrar_todo", {}),
-            ("control_energia", {"accion": "apagar"}),
         )
         with mock.patch.object(j, "llamar_groq") as groq:
             for nombre, argumentos in casos:
                 with self.subTest(tool=nombre):
                     respuesta = self.accion(nombre, **argumentos)
+                    self.assertEqual(respuesta.status_code, 200)
                     self.assertEqual(respuesta.json()["response"], "ok")
                     self.acciones[nombre].assert_called_once_with(**argumentos)
         groq.assert_not_called()
+
+    def test_acciones_destructivas_exigen_challenge_confirm_2_fases(self):
+        casos = (
+            ("control_energia", {"accion": "apagar"}),
+            ("control_energia", {"accion": "reiniciar"}),
+            ("cerrar_todo", {}),
+            ("cerrar_aplicacion", {"app_name": "discord"}),
+        )
+        for nombre, argumentos in casos:
+            with self.subTest(tool=nombre, args=argumentos):
+                self.acciones[nombre].reset_mock()
+                r1 = self.accion(nombre, **argumentos)
+                self.assertEqual(r1.status_code, 409)
+                datos1 = r1.json()
+                self.assertIs(datos1.get("requiere_confirmacion"), True)
+                nonce = datos1.get("confirmacion_id")
+                self.assertIsInstance(nonce, str)
+                self.assertTrue(len(nonce) > 0)
+                self.acciones[nombre].assert_not_called()
+
+                r2 = self.accion(nombre, confirmacion_id=nonce, **argumentos)
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r2.json()["response"], "ok")
+                self.acciones[nombre].assert_called_once_with(**argumentos)
+
+                r3 = self.accion(nombre, confirmacion_id=nonce, **argumentos)
+                self.assertEqual(r3.status_code, 409)
+                self.acciones[nombre].assert_called_once_with(**argumentos)
+
+    def test_rechaza_confirmado_booleano_y_args_bool(self):
+        r_extra = self.cliente.post(
+            "/deck/accion",
+            json={"tool": "control_energia", "args": {"accion": "apagar"}, "confirmado": True},
+        )
+        self.assertEqual(r_extra.status_code, 422)
+        self.acciones["control_energia"].assert_not_called()
+
+        r_bool = self.cliente.post(
+            "/deck/accion",
+            json={"tool": "control_energia", "args": {"accion": True}},
+        )
+        self.assertEqual(r_bool.status_code, 400)
+        self.acciones["control_energia"].assert_not_called()
+
+    def test_challenge_expirado_alterado_o_invalido(self):
+        # 1. TTL expirado (+31s)
+        with mock.patch.object(self.router_deck.time, "monotonic", return_value=1000.0):
+            r1 = self.accion("control_energia", accion="apagar")
+            self.assertEqual(r1.status_code, 409)
+            nonce_exp = r1.json()["confirmacion_id"]
+        with mock.patch.object(self.router_deck.time, "monotonic", return_value=1031.0):
+            r_exp = self.accion("control_energia", confirmacion_id=nonce_exp, accion="apagar")
+            self.assertEqual(r_exp.status_code, 409)
+        self.acciones["control_energia"].assert_not_called()
+
+        # 2. Alteración de args consume el nonce (reintentar con args originales también da 409)
+        r_orig = self.accion("control_energia", accion="apagar")
+        nonce_alt = r_orig.json()["confirmacion_id"]
+        r_alt = self.accion("control_energia", confirmacion_id=nonce_alt, accion="reiniciar")
+        self.assertEqual(r_alt.status_code, 409)
+        r_reintento = self.accion("control_energia", confirmacion_id=nonce_alt, accion="apagar")
+        self.assertEqual(r_reintento.status_code, 409)
+        self.acciones["control_energia"].assert_not_called()
+
+        # 3. Alteración de tool también consume el nonce
+        r_orig_tool = self.accion("cerrar_todo")
+        nonce_tool = r_orig_tool.json()["confirmacion_id"]
+        r_alt_tool = self.accion("cerrar_aplicacion", confirmacion_id=nonce_tool, app_name="discord")
+        self.assertEqual(r_alt_tool.status_code, 409)
+        r_reintento_tool = self.accion("cerrar_todo", confirmacion_id=nonce_tool)
+        self.assertEqual(r_reintento_tool.status_code, 409)
+        self.acciones["cerrar_todo"].assert_not_called()
+        self.acciones["cerrar_aplicacion"].assert_not_called()
+
+        # 4. Nonce inexistente o vacío
+        self.assertEqual(
+            self.accion("cerrar_todo", confirmacion_id="no-existe").status_code,
+            409,
+        )
+        self.assertEqual(
+            self.accion("cerrar_todo", confirmacion_id="").status_code,
+            409,
+        )
+        self.acciones["cerrar_todo"].assert_not_called()
+
+        # 5. control_energia con acción inválida -> 400 sin emitir challenge
+        r_inv = self.accion("control_energia", accion="suspender")
+        self.assertEqual(r_inv.status_code, 400)
+        self.assertNotIn("confirmacion_id", r_inv.json())
+        self.acciones["control_energia"].assert_not_called()
 
     def test_teclado_respeta_el_contrato_del_servicio(self):
         teclado = self.teclado

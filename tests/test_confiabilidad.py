@@ -21,7 +21,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(__file__))
 import entorno  # noqa: F401
 import madeline_server as j
-from resultado import EstadoResultado, Resultado, normalizar_resultado
+from core.conversacion import CategoriaAccion
+from resultado import EstadoResultado, PREFIJOS_ERROR_DEFAULT, Resultado, normalizar_resultado
 
 
 class TestResultadoEstructurado(unittest.TestCase):
@@ -374,6 +375,92 @@ class TestRespuestaCapturaVariadaSinGenerico(unittest.IsolatedAsyncioTestCase):
         # No debe ser el fallback estático "Listo, hecho."
         self.assertNotEqual(resp.response, "Listo, hecho.")
         self.assertEqual(resp.image_path, "/captura/test1234")
+
+
+class TestComandoLocalNoReconocido(unittest.TestCase):
+    """Regresión Bloque 1: comandos desconocidos y alias no despachados fallan explícitamente."""
+
+    def setUp(self):
+        j.gestor_estado_conversacional.reiniciar_todo()
+        self.addCleanup(j.gestor_estado_conversacional.reiniciar_todo)
+
+    def test_comando_desconocido_devuelve_resultado_failure(self):
+        res = j.ejecutar_comando_local("comando_inexistente_xyz", {})
+        self.assertIsInstance(res, Resultado)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.estado, EstadoResultado.FAILURE)
+        self.assertEqual(str(res), "Comando local no reconocido.")
+        self.assertEqual(res.evidencia, {"comando": "comando_inexistente_xyz", "reconocido": False})
+        self.assertFalse(normalizar_resultado("Comando local no reconocido.").ok)
+        self.assertEqual(j.PREFIJOS_ERROR, PREFIJOS_ERROR_DEFAULT)
+
+    def test_alias_herramientas_no_despachados_no_ejecutan_y_fallan(self):
+        casos = (
+            ("ajustar_volumen", {"accion": "subir", "porcentaje": 10}),
+            ("control_multimedia", {"accion": "pausa"}),
+            ("controlar_bluetooth", {"accion": "encender"}),
+            ("tomar_captura", {}),
+            ("control_energia", {"accion": "apagar"}),
+        )
+        with mock.patch.object(j, "ajustar_volumen") as m_vol, \
+             mock.patch.object(j, "control_multimedia") as m_mm, \
+             mock.patch.object(j, "controlar_bluetooth") as m_bt, \
+             mock.patch.object(j, "tomar_captura") as m_cap, \
+             mock.patch.object(j, "control_energia") as m_ene:
+            for nombre, args in casos:
+                with self.subTest(comando=nombre):
+                    res = j.ejecutar_comando_local(nombre, args)
+                    self.assertIsInstance(res, Resultado)
+                    self.assertFalse(res.ok)
+                    self.assertEqual(res.estado, EstadoResultado.FAILURE)
+            m_vol.assert_not_called()
+            m_mm.assert_not_called()
+            m_bt.assert_not_called()
+            m_cap.assert_not_called()
+            m_ene.assert_not_called()
+
+    def test_sin_falsos_exitos_ni_muletillas(self):
+        res = j.ejecutar_comando_local("ajustar_volumen", {"accion": "subir", "porcentaje": 10})
+        r_local = j.respuesta_local("ajustar_volumen", {"accion": "subir", "porcentaje": 10}, res)
+        r_resumen = j.resumir_resultados_locales(
+            [("ajustar_volumen", {"accion": "subir", "porcentaje": 10}, res)]
+        )
+        for texto in (r_local, r_resumen):
+            self.assertIn("Comando local no reconocido.", texto)
+            self.assertNotIn("Subí el volumen", texto)
+            self.assertNotIn("%", texto)
+            for muletilla in j.MULETILLAS:
+                self.assertNotIn(muletilla, texto)
+
+    def test_clasificacion_en_estado_conversacional(self):
+        j.ejecutar_comandos_locales([("comando_inexistente_xyz", {})], origen="pc")
+        snap_desc = j.gestor_estado_conversacional.obtener_instantanea("pc")
+        self.assertEqual(snap_desc.accion_reciente.categoria, CategoriaAccion.ACCION_DESCONOCIDA)
+        self.assertEqual(snap_desc.accion_reciente.resultado.estado, EstadoResultado.FAILURE)
+
+        j.ejecutar_comandos_locales([("ajustar_volumen", {"accion": "subir", "porcentaje": 10})], origen="pc")
+        snap_alias = j.gestor_estado_conversacional.obtener_instantanea("pc")
+        self.assertEqual(snap_alias.accion_reciente.categoria, CategoriaAccion.ACCION_FALLIDA)
+        self.assertNotEqual(snap_alias.accion_reciente.categoria, CategoriaAccion.ACCION_VERIFICADA)
+
+    def test_repeticion_accion_alias_no_despachado_no_llama_herramienta(self):
+        j.gestor_estado_conversacional.registrar_accion_local(
+            "pc",
+            "ajustar_volumen",
+            {"accion": "subir", "porcentaje": 10},
+            Resultado(True, "Subido", estado=EstadoResultado.SUCCESS),
+        )
+        with mock.patch.object(j, "ajustar_volumen") as m_vol:
+            _ok, resp = j.procesar_repeticion_accion(origen="pc")
+        m_vol.assert_not_called()
+        self.assertIn("Comando local no reconocido.", resp)
+        self.assertNotIn("Subí", resp)
+        self.assertNotIn("%", resp)
+        for muletilla in j.MULETILLAS:
+            self.assertNotIn(muletilla, resp)
+        snap = j.gestor_estado_conversacional.obtener_instantanea("pc")
+        self.assertEqual(snap.accion_reciente.resultado.estado, EstadoResultado.FAILURE)
+        self.assertEqual(snap.accion_reciente.categoria, CategoriaAccion.ACCION_FALLIDA)
 
 
 if __name__ == "__main__":

@@ -399,6 +399,42 @@ class TestTTSServiceCicloDeVida(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_tel, "/audios/test.mp3")
             mock_tel.assert_called_once()
 
+    def test_14_resolver_ruta_audio_telefono_valida_y_rechaza_inseguros(self):
+        """resolver_ruta_audio_telefono acepta solo el patrón canónico dentro de carpeta y rechaza symlinks."""
+        with tempfile.TemporaryDirectory() as base_tmp:
+            carpeta = os.path.join(base_tmp, "audios")
+            os.makedirs(carpeta, exist_ok=True)
+
+            nombre_valido = "respuesta_madeline_abcdef012345.mp3"
+            ruta_valida = os.path.join(carpeta, nombre_valido)
+            with open(ruta_valida, "wb") as f:
+                f.write(b"ID3ok")
+
+            self.assertEqual(
+                tts.resolver_ruta_audio_telefono(nombre_valido, carpeta=carpeta),
+                os.path.realpath(ruta_valida),
+            )
+
+            invalidos = (
+                "otro.mp3",
+                "respuesta_madeline_ABCDEF012345.mp3",
+                "respuesta_madeline_123.mp3",
+                "../secret.mp3",
+                "respuesta_madeline_abcdef012345.mp3.bak",
+                "",
+                None,
+            )
+            for nombre in invalidos:
+                with self.subTest(nombre=nombre):
+                    self.assertIsNone(tts.resolver_ruta_audio_telefono(nombre, carpeta=carpeta))
+
+            archivo_externo = os.path.join(base_tmp, "externo.mp3")
+            with open(archivo_externo, "wb") as f:
+                f.write(b"secreto")
+            nombre_link = "respuesta_madeline_000000000001.mp3"
+            os.symlink(archivo_externo, os.path.join(carpeta, nombre_link))
+            self.assertIsNone(tts.resolver_ruta_audio_telefono(nombre_link, carpeta=carpeta))
+
 
 if __name__ == "__main__":
     unittest.main()

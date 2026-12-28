@@ -3,7 +3,9 @@
 import asyncio
 import re
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from core.models import ChatRequest, ChatResponse, ComandoTexto
+from services import tts as _tts
 from services.stt import (
     STTConfigurationError,
     STTConnectionError,
@@ -128,6 +130,15 @@ async def comando_audio_endpoint(
     resultado = await server.procesar_mensaje(request_data, origen=origen)
     resultado.transcripcion = mensaje_usuario
     return resultado
+
+
+@router.get("/audios/{nombre}")
+def obtener_audio_endpoint(nombre: str):
+    """Sirve un audio temporal generado para el teléfono tras autenticación."""
+    ruta = _tts.resolver_ruta_audio_telefono(nombre, carpeta=server.CARPETA_AUDIOS)
+    if not ruta:
+        raise HTTPException(status_code=404, detail="Ese audio ya no está disponible.")
+    return FileResponse(ruta, media_type="audio/mpeg")
 
 
 @router.post("/comando_texto", response_model=ChatResponse)

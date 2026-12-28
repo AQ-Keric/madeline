@@ -3,7 +3,7 @@
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 @dataclass
@@ -51,5 +51,7 @@ class ComandoTexto(BaseModel):
 
 
 class AccionDeck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     tool: str
     args: dict = {}
+    confirmacion_id: Optional[str] = None

@@ -117,7 +117,7 @@ class TestIntegracionU43CC5(unittest.TestCase):
              mock.patch.object(ms, "crear_proveedor_llm", wraps=ms.crear_proveedor_llm) as spy_factory, \
              mock.patch.object(ms, "procesar_salida_de_voz", mock.AsyncMock(return_value="/audios/resp.mp3")):
             os.environ.pop("MADELINE_LLM_PROVIDER", None)
-            with TestClient(ms.app) as client:
+            with TestClient(ms.app, client=("127.0.0.1", 50000)) as client:
                 runtime = ms.app.state.runtime
                 self.assertEqual(ms.obtener_llm_provider().nombre, "groq")
                 spy_factory.assert_called()
@@ -162,7 +162,7 @@ class TestIntegracionU43CC5(unittest.TestCase):
                  side_effect=AssertionError("No debe instanciarse OllamaProvider"),
              ), \
              mock.patch.object(ms, "procesar_salida_de_voz", mock.AsyncMock(return_value=None)):
-            with TestClient(ms.app) as client:
+            with TestClient(ms.app, client=("127.0.0.1", 50000)) as client:
                 runtime = ms.app.state.runtime
                 for indice, (nombre, error, status_esperado, texto_esperado) in enumerate(casos, start=1):
                     with self.subTest(caso=nombre), mock.patch.object(
@@ -204,7 +204,7 @@ class TestIntegracionU43CC5(unittest.TestCase):
              ), \
              mock.patch.object(ms, "procesar_salida_de_voz", mock.AsyncMock(return_value="/audios/ollama.mp3")), \
              mock.patch.object(ms, "interrumpir_voz_pc"):
-            with TestClient(ms.app) as client:
+            with TestClient(ms.app, client=("127.0.0.1", 50000)) as client:
                 runtime = ms.app.state.runtime
                 conv = runtime.proveedores.conversacion
                 mgr = conv.server_manager
@@ -290,7 +290,7 @@ class TestIntegracionU43CC5(unittest.TestCase):
              mock.patch.object(hyprland, "leer_escritorios", return_value=([1, 2], 1)), \
              mock.patch.object(recados, "listar", return_value=[]), \
              mock.patch.object(agenda, "eventos_entre", return_value=[]):
-            with TestClient(ms.app) as client:
+            with TestClient(ms.app, client=("127.0.0.1", 50000)) as client:
                 r_sensores = client.get("/sensores")
                 self.assertEqual(r_sensores.status_code, 200)
                 self.assertEqual(
@@ -351,7 +351,7 @@ class TestIntegracionU43CC5(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MADELINE_LLM_PROVIDER": "ollama", "GROQ_API_KEY": "test"}), \
              mock.patch.object(memoria, "_embedding", side_effect=memoria._calcular_embedding_coordinado), \
              mock.patch.object(ms, "procesar_salida_de_voz", mock.AsyncMock(return_value=None)):
-            with TestClient(ms.app) as client:
+            with TestClient(ms.app, client=("127.0.0.1", 50000)) as client:
                 runtime = ms.app.state.runtime
                 conv = runtime.proveedores.conversacion
                 mgr = conv.server_manager

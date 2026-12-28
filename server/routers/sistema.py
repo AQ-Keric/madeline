@@ -13,6 +13,11 @@ router = APIRouter(tags=["sistema"])
 @router.get("/captura/{captura_id}")
 async def obtener_captura(captura_id: str, background_tasks: BackgroundTasks):
     """Sirve la captura con ese ID específico."""
+    if not screen.PATRON_ID_CAPTURA.fullmatch(captura_id):
+        raise HTTPException(
+            status_code=404,
+            detail="Esa captura ya no está disponible (puede que haya expirado)."
+        )
     ruta = screen.ruta_captura_disponible(captura_id)
     if not ruta:
         raise HTTPException(

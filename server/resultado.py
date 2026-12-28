@@ -85,7 +85,15 @@ class Resultado(str):
         return hash((self.mensaje, self.ok, self.estado.value))
 
 
-PREFIJOS_ERROR_DEFAULT = ("Error", "Pucha", "Falló", "No pude", "Hubo un drama", "Cancelado")
+PREFIJOS_ERROR_DEFAULT = (
+    "Error",
+    "Pucha",
+    "Falló",
+    "No pude",
+    "Hubo un drama",
+    "Cancelado",
+    "Comando local no reconocido",
+)
 
 
 def normalizar_resultado(valor: Any, nombre_comando: str = None) -> Resultado:

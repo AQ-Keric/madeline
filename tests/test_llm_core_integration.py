@@ -860,7 +860,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analizar_pantalla_despacha_via_llm_provider_sin_acceder_al_sdk_groq(self):
         """27. analizar_pantalla delega en prov.analizar_vision() sin invocar client.chat.completions.create."""
-        captura_id = "test_vision_01"
+        captura_id = "a00000000001"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRdummy_png")
@@ -889,7 +889,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
         import inspect
         self.assertTrue(inspect.iscoroutinefunction(ms.analizar_pantalla))
 
-        captura_id = "test_vision_async_02"
+        captura_id = "a00000000002"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -920,7 +920,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analizar_pantalla_flujo_completo_chat_router_local(self):
         """29. Pedido de visión vía router local se resuelve de forma no bloqueante y adjunta imagen."""
-        captura_id = "test_vision_router_03"
+        captura_id = "a00000000003"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -943,7 +943,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analizar_pantalla_flujo_completo_chat_tool_call(self):
         """30. LLM invocando tool call analizar_pantalla ejecuta la corrutina con await y adjunta imagen."""
-        captura_id = "test_vision_tool_04"
+        captura_id = "a00000000004"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -978,7 +978,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analizar_pantalla_manejo_error_rate_limit(self):
         """31. LLMRateLimitError en visión entrega mensaje amigable y limpia el archivo temporal."""
-        captura_id = "test_vision_rl_05"
+        captura_id = "a00000000005"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -996,7 +996,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analizar_pantalla_manejo_error_timeout(self):
         """32. LLMTimeoutError en visión entrega mensaje claro y limpia el archivo temporal."""
-        captura_id = "test_vision_to_06"
+        captura_id = "a00000000006"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -1014,7 +1014,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analizar_pantalla_manejo_error_llm_general(self):
         """33. LLMError general en visión es capturado con registro y limpieza sin lanzar excepción no controlada."""
-        captura_id = "test_vision_err_07"
+        captura_id = "a00000000007"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -1032,7 +1032,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analizar_pantalla_respuesta_vacia_modelo_pensando(self):
         """34. Respuesta vacía de visión (thinking sin respuesta final) produce aviso amigable."""
-        captura_id = "test_vision_empty_08"
+        captura_id = "a00000000008"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -1053,7 +1053,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
         """35. ejecutar_comando_local('analizar_pantalla', ...) soporta ejecución síncrona sin loop activo."""
         import concurrent.futures
 
-        captura_id = "test_vision_sync_09"
+        captura_id = "a00000000009"
         ruta_tmp = f"/tmp/captura_madeline_{captura_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -1076,8 +1076,8 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analisis_simultaneo_pc_telefono_orden_inverso_y_aislamiento_capturas(self):
         """36. Dos análisis simultáneos (PC y Teléfono) con finalización en orden inverso aíslan sus capturas."""
-        cap_pc = "simultaneo_pc_10"
-        cap_tel = "simultaneo_tel_10"
+        cap_pc = "a00000000010"
+        cap_tel = "b00000000010"
         ruta_pc = f"/tmp/captura_madeline_{cap_pc}.png"
         ruta_tel = f"/tmp/captura_madeline_{cap_tel}.png"
 
@@ -1134,8 +1134,8 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_analisis_simultaneo_uno_exitoso_otro_falla_no_corrompe_captura(self):
         """37. Una inferencia exitosa simultánea con una fallida no pierde ni borra la captura exitosa."""
-        cap_ok = "simultaneo_ok_11"
-        cap_fail = "simultaneo_fail_11"
+        cap_ok = "a00000000011"
+        cap_fail = "b00000000011"
         ruta_ok = f"/tmp/captura_madeline_{cap_ok}.png"
         ruta_fail = f"/tmp/captura_madeline_{cap_fail}.png"
 
@@ -1188,7 +1188,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelacion_durante_inferencia_vision_limpia_archivo(self):
         """38. Cancelar el await durante la inferencia de visión elimina el archivo temporal sin dejar huérfanos."""
-        cap_id = "cancel_infer_12"
+        cap_id = "a00000000012"
         ruta_tmp = f"/tmp/captura_madeline_{cap_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndummy")
@@ -1214,7 +1214,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelacion_durante_creacion_captura_limpia_post_terminacion(self):
         """39. Cancelar el await mientras el worker thread ejecuta tomar_captura() limpia el archivo al terminar."""
-        cap_id = "cancel_screen_13"
+        cap_id = "a00000000013"
         ruta_tmp = f"/tmp/captura_madeline_{cap_id}.png"
 
         def _tomar_captura_lenta(ancho_max=1280):
@@ -1239,7 +1239,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_preservacion_captura_exitosa_para_entrega_cliente(self):
         """40. Las capturas de análisis exitosos no se eliminan y quedan listas para /captura/{id}."""
-        cap_id = "deliver_ok_14"
+        cap_id = "a00000000014"
         ruta_tmp = f"/tmp/captura_madeline_{cap_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ndata")
@@ -1269,7 +1269,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
         res_async.close()
 
         # Despacho combinado en ejecutar_comandos_locales_async
-        cap_id = "combined_15"
+        cap_id = "a00000000015"
         ruta_tmp = f"/tmp/captura_madeline_{cap_id}.png"
         with open(ruta_tmp, "wb") as f:
             f.write(b"\x89PNG\r\ncombined")
@@ -1296,7 +1296,7 @@ class TestLLMCoreIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelacion_en_ventana_post_worker_captura_holder_limpia_archivo(self):
         """42. Cancelación en la ventana residual (worker terminó con cancel_token=False pero corrutina cancelada)."""
-        cap_id = "holder_clean_16"
+        cap_id = "a00000000016"
         ruta_tmp = f"/tmp/captura_madeline_{cap_id}.png"
 
         def _worker_tomar_captura(ancho_max=1280):

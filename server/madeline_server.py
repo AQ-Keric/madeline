@@ -32,10 +32,9 @@ from dotenv import load_dotenv
 from groq import Groq, RateLimitError, APITimeoutError
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from httpx import ReadError, SyncByteStream
 from pydantic import BaseModel
-from resultado import EstadoResultado, Resultado, normalizar_resultado
+from resultado import EstadoResultado, PREFIJOS_ERROR_DEFAULT, Resultado, normalizar_resultado
 
 # ============================================================
 # CONFIGURACIÓN
@@ -706,8 +705,31 @@ from core.models import (
     ComandoTexto,
     AccionDeck,
 )
+from core.conversacion import (
+    DesambiguacionPendiente,
+    OpcionDesambiguacion,
+    _descongelar_mapping,
+    calcular_edad as _calcular_edad_en,
+)
+from core.intenciones import (
+    ComandoInterpretado,
+    InterpretacionIntencion,
+    MotivoAmbiguedad,
+    TipoIntencion,
+    construir_desambiguacion_bluetooth,
+    detectar_ambiguedad_directa,
+    detectar_conflicto_comandos,
+    detectar_conflicto_en_texto,
+    interpretar_intencion,
+    resolver_referente_contextual,
+    resolver_respuesta_desambiguacion,
+)
 from core.state import (
     _calcular_edad,
+    gestor_estado_conversacional,
+    FaseConversacional,
+    CategoriaAccion,
+    InstantaneaEstadoConversacional,
     historiales_por_origen,
     MAX_TURNOS,
     acciones_locales_recientes,
@@ -969,7 +991,6 @@ app = FastAPI(title="Madeline API", description="API de la asistente Madeline", 
 # podía pedir cualquier archivo temporal del sistema, no solo los
 # audios de Madeline, con solo adivinar el nombre.
 CARPETA_AUDIOS = _tts.asegurar_carpeta_audios()
-app.mount("/audios", StaticFiles(directory=CARPETA_AUDIOS), name="audios")
 
 # ------------------------------------------------------------
 # AUTENTICACIÓN
@@ -979,27 +1000,47 @@ app.mount("/audios", StaticFiles(directory=CARPETA_AUDIOS), name="audios")
 # de la red tiene que traer el header X-Madeline-Token.
 #
 # Exentos:
-# - lo que viene del mismo PC (madeline_mic.sh, la bienvenida de Hyprland),
-# - /audios/ y /captura/: los nombres son aleatorios, duran pocos
-#   minutos, y el reproductor de audio de la app no puede mandar headers.
+# - únicamente peticiones desde loopback (127.0.0.1 / ::1).
+# Tanto /captura/ como /audios/ requieren autenticación remota.
 MADELINE_TOKEN = os.getenv("MADELINE_TOKEN", "").strip()
-RUTAS_SIN_TOKEN = ("/audios/", "/captura/")
+RUTAS_SIN_TOKEN = ()
 
 if not MADELINE_TOKEN:
-    print("[!] MADELINE_TOKEN no está en el .env: el servidor queda ABIERTO a toda la red local.")
+    print("[!] MADELINE_TOKEN no está en el .env: acceso remoto BLOQUEADO (fail-closed); solo se atiende loopback (127.0.0.1 / ::1).")
+
+
+def resolver_host_servidor(
+    token: Optional[str] = None,
+    host_config: Optional[str] = None,
+) -> str:
+    """Devuelve 127.0.0.1 si no hay token; host configurado o 0.0.0.0 si hay token."""
+    tok = (MADELINE_TOKEN if token is None else token) or ""
+    if not tok.strip():
+        return "127.0.0.1"
+    host = (os.getenv("MADELINE_HOST", "") if host_config is None else host_config) or ""
+    host = host.strip()
+    return host or "0.0.0.0"
 
 
 @app.middleware("http")
 async def verificar_token(request: Request, call_next):
-    if not MADELINE_TOKEN:
+    cliente = request.client.host if request.client else ""
+    if cliente in ("127.0.0.1", "::1"):
         return await call_next(request)
 
-    cliente = request.client.host if request.client else ""
-    if cliente in ("127.0.0.1", "::1") or request.url.path.startswith(RUTAS_SIN_TOKEN):
+    tok = (MADELINE_TOKEN or "").strip()
+    if not tok:
+        print(f"[!] Petición remota bloqueada (MADELINE_TOKEN vacío) desde {cliente}: {request.url.path}")
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Madeline requiere MADELINE_TOKEN configurado para acceso remoto."},
+        )
+
+    if RUTAS_SIN_TOKEN and request.url.path.startswith(RUTAS_SIN_TOKEN):
         return await call_next(request)
 
     token = request.headers.get("x-madeline-token", "")
-    if not secrets.compare_digest(token.encode(), MADELINE_TOKEN.encode()):
+    if not secrets.compare_digest(token.encode(), tok.encode()):
         print(f"[!] Petición rechazada sin token válido desde {cliente}: {request.url.path}")
         return JSONResponse(status_code=401, content={"detail": "Token de Madeline inválido."})
 
@@ -1488,7 +1529,7 @@ def limpiar_texto_para_voz(texto: str) -> str:
 def limpiar_respuesta_vision(texto: str) -> str:
     """Defensa extra sobre lo que devuelve el modelo de visión:
 
-    1. qwen3.6-27b es un modelo de razonamiento con modo 'thinking' —
+    1. qwen3.8-27b es un modelo de razonamiento con modo 'thinking' —
        aunque se lo pida en español y breve, a veces manda todo su
        razonamiento envuelto en <think>...</think> antes de la
        respuesta final. Lo sacamos igual, pase lo que pase con
@@ -4011,7 +4052,7 @@ def tipo_charla(t: str):
     return "ok"
 
 
-def router_local(texto: str, origen: str = "pc"):
+def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = False):
     """Detecta múltiples comandos locales dentro del mismo mensaje.
 
     El router es solo un atajo gratis para órdenes cortas y obvias
@@ -4029,24 +4070,12 @@ def router_local(texto: str, origen: str = "pc"):
     # Si el mensaje anterior dejó una acción destructiva esperando
     # confirmación, este mensaje se interpreta como la respuesta a
     # esa pregunta ANTES que como un comando nuevo.
-    conf_pendiente = memoria_contexto.obtener_confirmacion(origen)
-    if conf_pendiente:
-        if re.search(
-            r"\b(s[ií]|confirmo|dale|procede|afirmativo|adelante|hazlo|hágalo|hagalo)\b",
-            t_crudo
-        ):
-            memoria_contexto.fijar_confirmacion(None, origen=origen)
-            return [("energia", conf_pendiente)]
-
-        # Cualquier otra cosa cancela lo pendiente — nunca se queda
-        # "colgado" esperando sí/no para siempre.
-        memoria_contexto.fijar_confirmacion(None, origen=origen)
-
-        if re.search(r"\b(no|cancela|cancelar|negativo|olv[ií]dalo)\b", t_crudo):
+    if not _solo_inspeccion:
+        estado_conf, conf_obj = gestor_estado_conversacional.resolver_confirmacion(origen, texto)
+        if estado_conf == "CONFIRMADA" and conf_obj is not None:
+            return [(conf_obj.comando, conf_obj.args_copia())]
+        if estado_conf == "CANCELADA":
             return [("confirmacion_cancelada", {})]
-
-        # Si no fue ni sí ni no, seguimos procesando el mensaje como
-        # un comando nuevo y normal (no lo perdemos).
 
     # ------------------------------------------------------------
     # FILTRO DE ÓRDENES NEGADAS
@@ -4086,19 +4115,23 @@ def router_local(texto: str, origen: str = "pc"):
     if es_pedido_de_musica(texto):
         return [("radio_musica", {})]
 
+    avatar_cmds = []
     if re.search(
         r"\b(?:mu[eé]strate|sal a pasear|sal a la pantalla|sal a dar una vuelta)\b"
         r"|^(?:madeline[,\s]+)?(?:sal|salt|salte|mu[eé]strate|aparece|as[oó]mate)[\s.!¡¿?]*$",
         t_crudo,
     ):
-        return [("mostrar_avatar", {"accion": "mostrar"})]
+        avatar_cmds.append(("mostrar_avatar", {"accion": "mostrar"}))
 
     if re.search(
         r"\b(?:esc[oó]ndete|escondete|oc[uú]ltate|ocultate|vete a tu rinc[oó]n|gu[aá]rdate|guardate)\b"
         r"|^(?:madeline[,\s]+)?(?:esc[oó]ndete|escondete|oc[uú]ltate|ocultate)[\s.!¡¿?]*$",
         t_crudo,
     ):
-        return [("mostrar_avatar", {"accion": "esconder"})]
+        avatar_cmds.append(("mostrar_avatar", {"accion": "esconder"}))
+
+    if avatar_cmds:
+        return avatar_cmds
 
     recordatorio = extraer_recordatorio(texto)
     if recordatorio:
@@ -4241,7 +4274,8 @@ def router_local(texto: str, origen: str = "pc"):
         rf"|\bapaga(?:r)?\s+{palabras_pc}\b",
         t
     ):
-        memoria_contexto.fijar_confirmacion({"accion": "apagar"}, origen=origen)
+        if not _solo_inspeccion:
+            memoria_contexto.fijar_confirmacion({"accion": "apagar"}, origen=origen, comando="energia")
         return [("confirmar_accion", {"accion": "apagar"})]
 
     if re.search(
@@ -4249,7 +4283,8 @@ def router_local(texto: str, origen: str = "pc"):
         rf"|\breinicia(?:r)?\s+{palabras_pc}\b",
         t
     ):
-        memoria_contexto.fijar_confirmacion({"accion": "reiniciar"}, origen=origen)
+        if not _solo_inspeccion:
+            memoria_contexto.fijar_confirmacion({"accion": "reiniciar"}, origen=origen, comando="energia")
         return [("confirmar_accion", {"accion": "reiniciar"})]
 
     palabras_actualizar = (
@@ -4568,7 +4603,7 @@ def elegir_variada(opciones: list) -> str:
     return elegida
 
 
-PREFIJOS_ERROR = ("Error", "Pucha", "Falló", "No pude", "Hubo un drama", "Cancelado")
+PREFIJOS_ERROR = PREFIJOS_ERROR_DEFAULT
 
 # Respuestas que ya son una frase completa (una pregunta, un aviso, un
 # saludo): envolverlas con "Claro, Keric. ¿Quieres...?" suena raro.
@@ -4646,20 +4681,8 @@ async def ejecutar_comandos_locales_async(comandos, origen: str = "pc"):
         res_norm = normalizar_resultado(resultado, nombre)
         resultados.append((nombre, args, res_norm))
 
-        if nombre == "info_cancion":
-            texto = res_norm.mensaje
-            if texto.startswith("Actualmente está sonando:"):
-                memoria_contexto["cancion"] = texto.replace(
-                    "Actualmente está sonando:", ""
-                ).strip()
-
-        memoria_contexto.fijar_ultimo_resultado(res_norm, origen=origen)
-        acciones_locales_recientes[origen] = AccionLocalReciente(
-            comando=nombre,
-            args=args,
-            resultado=res_norm,
-            timestamp=time.monotonic(),
-            origen=origen,
+        gestor_estado_conversacional.registrar_accion_local(
+            origen, nombre, args, res_norm
         )
 
     return resultados
@@ -4695,20 +4718,8 @@ def ejecutar_comandos_locales(comandos, origen: str = "pc"):
         res_norm = normalizar_resultado(resultado, nombre)
         resultados.append((nombre, args, res_norm))
 
-        if nombre == "info_cancion":
-            texto = res_norm.mensaje
-            if texto.startswith("Actualmente está sonando:"):
-                memoria_contexto["cancion"] = texto.replace(
-                    "Actualmente está sonando:", ""
-                ).strip()
-
-        memoria_contexto.fijar_ultimo_resultado(res_norm, origen=origen)
-        acciones_locales_recientes[origen] = AccionLocalReciente(
-            comando=nombre,
-            args=args,
-            resultado=res_norm,
-            timestamp=time.monotonic(),
-            origen=origen,
+        gestor_estado_conversacional.registrar_accion_local(
+            origen, nombre, args, res_norm
         )
 
     return resultados
@@ -4964,8 +4975,10 @@ PATRON_SEGUIMIENTO_ACCION = re.compile(
 def contexto_para_pregunta(texto: str, origen: str = "pc") -> str:
     """Devuelve solo el contexto mínimo necesario para una pregunta."""
     t = texto.lower()
+    snap = gestor_estado_conversacional.obtener_instantanea(origen)
 
-    if memoria_contexto.get("cancion") and any(
+    ent_cancion = snap.entidades_activas.get("cancion")
+    if ent_cancion is not None and any(
         palabra in t
         for palabra in [
             "canción", "cancion", "tema", "artista",
@@ -4975,11 +4988,11 @@ def contexto_para_pregunta(texto: str, origen: str = "pc") -> str:
     ):
         return (
             "Contexto reciente: la canción consultada fue "
-            f"'{memoria_contexto['cancion']}'."
+            f"'{ent_cancion.valor}'."
         )
 
-    accion_reciente = acciones_locales_recientes.get(origen)
-    if accion_reciente and (_calcular_edad(accion_reciente.timestamp) <= 120.0):
+    accion_reciente = snap.accion_reciente
+    if accion_reciente is not None:
         intencion = clasificar_intencion_seguimiento(texto)
         t_sin_tildes = quitar_tildes(texto) if "quitar_tildes" in globals() else texto
 
@@ -4993,7 +5006,7 @@ def contexto_para_pregunta(texto: str, origen: str = "pc") -> str:
                 debe_inyectar = True
 
         if debe_inyectar:
-            delta = int(_calcular_edad(accion_reciente.timestamp))
+            delta = int(_calcular_edad_en(accion_reciente.timestamp, ahora=snap.evaluada_en))
             estado_val = getattr(accion_reciente.resultado, "estado", None)
             if hasattr(estado_val, "value"):
                 estado_nombre = estado_val.value.upper()
@@ -5002,23 +5015,24 @@ def contexto_para_pregunta(texto: str, origen: str = "pc") -> str:
             else:
                 estado_nombre = "SUCCESS" if getattr(accion_reciente.resultado, "ok", True) else "FAILURE"
 
-            evid = getattr(accion_reciente.resultado, "evidencia", {}) or {}
+            args_dict = _descongelar_mapping(accion_reciente.args)
+            evid = _descongelar_mapping(accion_reciente.resultado.evidencia)
             evid_str = f" Evidencia: {evid}." if evid else ""
             msg = getattr(accion_reciente.resultado, "mensaje", str(accion_reciente.resultado))
             return (
                 f"Contexto de acción reciente en el sistema (hace {delta}s):\n"
-                f"- Acción: {accion_reciente.comando} ({accion_reciente.args})\n"
+                f"- Acción: {accion_reciente.comando} ({args_dict})\n"
                 f"- Estado: {estado_nombre} ({msg}.{evid_str})"
             )
 
-    ultimo_res = memoria_contexto.obtener_ultimo_resultado(origen)
+    ultimo_res = snap.ultimo_resultado
     if ultimo_res and any(
         palabra in t
         for palabra in ["eso", "esa", "ese", "lo anterior", "antes", "respuesta"]
     ):
         ultimo_str = str(ultimo_res)
-        turnos_origen = historiales_por_origen.get(origen, [])
-        if turnos_origen and ultimo_str in turnos_origen[-1].asistente:
+        turnos_activos = snap.turnos_calientes + snap.turnos_tibios
+        if turnos_activos and ultimo_str in turnos_activos[-1].asistente:
             return ""
         return (
             "Contexto reciente: la última respuesta fue: "
@@ -5125,7 +5139,12 @@ def ejecutar_comando_local(nombre: str, args: dict):
     if nombre == "mostrar_avatar":
         return mostrar_avatar(**args)
 
-    return "Comando local no reconocido."
+    return Resultado(
+        ok=False,
+        mensaje="Comando local no reconocido.",
+        evidencia={"comando": nombre, "reconocido": False},
+        estado=EstadoResultado.FAILURE,
+    )
 
 
 # ============================================================
@@ -5385,8 +5404,9 @@ def afirma_ejecucion_accion(texto: str) -> bool:
 def procesar_repeticion_accion(origen: str = "pc") -> tuple[bool, str]:
     """Procesa una solicitud de repetición segura de la última acción local.
     Devuelve (exito, respuesta_texto)."""
-    accion_reciente = acciones_locales_recientes.get(origen)
-    if not accion_reciente or (_calcular_edad(accion_reciente.timestamp) > 120.0):
+    snap = gestor_estado_conversacional.obtener_instantanea(origen)
+    accion_reciente = snap.accion_reciente
+    if accion_reciente is None:
         return False, "No tengo ninguna acción reciente para repetir, Keric."
 
     res_ant = accion_reciente.resultado
@@ -5397,11 +5417,12 @@ def procesar_repeticion_accion(origen: str = "pc") -> tuple[bool, str]:
         return True, "La orden anterior todavía se está iniciando en el sistema, Keric. Por favor espera a que termine de cargar."
 
     cmd = accion_reciente.comando
-    args = dict(accion_reciente.args)
+    args = accion_reciente.args_copia()
 
     # Bloqueo o confirmación para acciones destructivas
     if cmd in ("energia", "control_energia", "confirmar_accion", "cerrar_todo"):
-        memoria_contexto.fijar_confirmacion(args, origen=origen)
+        cmd_conf = "cerrar_todo" if cmd == "cerrar_todo" else "energia"
+        memoria_contexto.fijar_confirmacion(args, origen=origen, comando=cmd_conf)
         verbo = "apagar" if args.get("accion") == "apagar" else "reiniciar" if args.get("accion") == "reiniciar" else "cerrar todas las aplicaciones"
         return True, f"¿Confirmas que quieres {verbo} el sistema, Keric? Di 'sí' para seguir."
 
@@ -5456,10 +5477,7 @@ def procesar_repeticion_accion(origen: str = "pc") -> tuple[bool, str]:
             },
             estado=EstadoResultado.SUCCESS if despachado else EstadoResultado.FAILURE,
         )
-        acciones_locales_recientes[origen] = AccionLocalReciente(
-            comando=cmd, args=args, resultado=res_norm, timestamp=time.monotonic(), origen=origen
-        )
-        memoria_contexto.fijar_ultimo_resultado(res_norm, origen=origen)
+        gestor_estado_conversacional.registrar_accion_local(origen, cmd, args, res_norm)
         texto = respuesta_local(cmd, args, res_norm)
         return True, texto
 
@@ -5467,20 +5485,14 @@ def procesar_repeticion_accion(origen: str = "pc") -> tuple[bool, str]:
     if cmd in ("volumen", "ajustar_volumen") and args.get("accion") in ("setear", "fijar"):
         res = ejecutar_comando_local(cmd, args)
         res_norm = normalizar_resultado(res, cmd)
-        acciones_locales_recientes[origen] = AccionLocalReciente(
-            comando=cmd, args=args, resultado=res_norm, timestamp=time.monotonic(), origen=origen
-        )
-        memoria_contexto.fijar_ultimo_resultado(res_norm, origen=origen)
+        gestor_estado_conversacional.registrar_accion_local(origen, cmd, args, res_norm)
         porc = args.get("porcentaje", args.get("valor", 0))
         return True, f"El volumen ya se encuentra al {porc}%."
 
     # Ejecutar la acción repetida
     res = ejecutar_comando_local(cmd, args)
     res_norm = normalizar_resultado(res, cmd)
-    acciones_locales_recientes[origen] = AccionLocalReciente(
-        comando=cmd, args=args, resultado=res_norm, timestamp=time.monotonic(), origen=origen
-    )
-    memoria_contexto.fijar_ultimo_resultado(res_norm, origen=origen)
+    gestor_estado_conversacional.registrar_accion_local(origen, cmd, args, res_norm)
     texto = respuesta_local(cmd, args, res_norm)
     return True, texto
 
@@ -5510,17 +5522,133 @@ async def _procesar_mensaje(
         ahora_mono = time.monotonic()
         intencion = clasificar_intencion_seguimiento(mensaje_usuario)
 
+        # 0. PRECEDENCIA DE CONFIRMACIÓN PENDIENTE
+        snap_inicial = gestor_estado_conversacional.obtener_instantanea(origen)
+        if snap_inicial.fase == FaseConversacional.ESPERANDO_CONFIRMACION:
+            estado_conf, conf_obj = gestor_estado_conversacional.resolver_confirmacion(origen, mensaje_usuario)
+            if estado_conf == "CONFIRMADA" and conf_obj is not None:
+                comandos_conf = [(conf_obj.comando, conf_obj.args_copia())]
+                registro["ruta"] = "router"
+                registro["acciones"] = [[n, a] for n, a in comandos_conf]
+                resultados = await ejecutar_comandos_locales_async(comandos_conf, origen=origen)
+                texto_final = resumir_resultados_locales(resultados)
+                audio_path_response = await procesar_salida_de_voz(texto_final, origen)
+                return ChatResponse(response=texto_final, audio_path=audio_path_response)
+            if estado_conf == "CANCELADA":
+                comandos_conf = [("confirmacion_cancelada", {})]
+                registro["ruta"] = "router"
+                registro["acciones"] = [[n, a] for n, a in comandos_conf]
+                resultados = await ejecutar_comandos_locales_async(comandos_conf, origen=origen)
+                texto_final = resumir_resultados_locales(resultados)
+                audio_path_response = await procesar_salida_de_voz(texto_final, origen)
+                return ChatResponse(response=texto_final, audio_path=audio_path_response)
+            snap_inicial = gestor_estado_conversacional.obtener_instantanea(origen)
+
+        # 0.5. PRECEDENCIA DE DESAMBIGUACIÓN PENDIENTE
+        if snap_inicial.fase == FaseConversacional.ESPERANDO_DESAMBIGUACION:
+            pendiente_d = gestor_estado_conversacional.obtener_desambiguacion(origen)
+            if pendiente_d is not None:
+                def _es_cmd_nuevo(texto_cand: str) -> bool:
+                    cmds_cand = router_local(texto_cand, origen=origen, _solo_inspeccion=True)
+                    if cmds_cand:
+                        return True
+                    if es_orden_negada(texto_cand) or es_pregunta_explicativa_o_hipotetica(texto_cand):
+                        return False
+                    est_ref_cand, _, _ = resolver_referente_contextual(texto_cand, snap_inicial)
+                    return est_ref_cand != "NO_APLICA"
+
+                estado_d, comandos_res, nueva_desamb = resolver_respuesta_desambiguacion(
+                    pendiente_d,
+                    mensaje_usuario,
+                    resolver_app_fn=resolver_app,
+                    es_comando_nuevo_fn=_es_cmd_nuevo,
+                    max_reintentos=gestor_estado_conversacional.politica.max_reintentos_desambiguacion,
+                )
+                if estado_d == "CANCELADA":
+                    gestor_estado_conversacional.limpiar_desambiguacion(origen)
+                    registro["ruta"] = "desambiguacion"
+                    registro["acciones"] = []
+                    texto_final = "Entendido, cancelé la aclaración."
+                    audio_path_response = await procesar_salida_de_voz(texto_final, origen)
+                    return ChatResponse(response=texto_final, audio_path=audio_path_response)
+                if estado_d == "AGOTADA":
+                    gestor_estado_conversacional.limpiar_desambiguacion(origen)
+                    registro["ruta"] = "desambiguacion"
+                    registro["acciones"] = []
+                    texto_final = "No logré entender a qué te referías, así que cancelé la aclaración."
+                    audio_path_response = await procesar_salida_de_voz(texto_final, origen)
+                    return ChatResponse(response=texto_final, audio_path=audio_path_response)
+                if estado_d == "REPREGUNTAR" and nueva_desamb is not None:
+                    gestor_estado_conversacional.fijar_desambiguacion(origen, nueva_desamb)
+                    registro["ruta"] = "desambiguacion"
+                    registro["acciones"] = []
+                    audio_path_response = await procesar_salida_de_voz(nueva_desamb.pregunta, origen)
+                    return ChatResponse(response=nueva_desamb.pregunta, audio_path=audio_path_response)
+                if estado_d == "RESUELTA":
+                    gestor_estado_conversacional.limpiar_desambiguacion(origen)
+                    # Invariante de seguridad: una desambiguación jamás ejecuta acciones destructivas sin confirmar.
+                    cmd_destructivo = next(
+                        ((n, a) for n, a in comandos_res if n in ("energia", "control_energia", "confirmar_accion")),
+                        None,
+                    )
+                    if cmd_destructivo is not None:
+                        _, args_dest = cmd_destructivo
+                        accion_dest = args_dest.get("accion", "apagar")
+                        gestor_estado_conversacional.fijar_confirmacion(
+                            origen,
+                            "energia",
+                            {"accion": accion_dest},
+                            motivo="Confirmación requerida tras desambiguación",
+                        )
+                        comandos_exec = [("confirmar_accion", {"accion": accion_dest})]
+                    else:
+                        comandos_exec = comandos_res
+                    registro["ruta"] = "desambiguacion"
+                    registro["acciones"] = [[n, a] for n, a in comandos_exec]
+                    resultados = await ejecutar_comandos_locales_async(comandos_exec, origen=origen)
+                    texto_final = resumir_resultados_locales(resultados)
+                    for nombre, args, res_norm in resultados:
+                        if nombre == "captura" and str(res_norm).startswith("CAPTURA_LISTA"):
+                            cid = str(res_norm).split(":", 1)[1]
+                            if ruta_captura_disponible(cid):
+                                image_path_response = f"/captura/{cid}"
+                                if origen == "pc":
+                                    enviar_captura_al_telefono(cid)
+                        elif nombre == "analizar_pantalla" and getattr(res_norm, "ok", True):
+                            cid = getattr(res_norm, "evidencia", {}).get("captura_id")
+                            if cid and ruta_captura_disponible(cid):
+                                image_path_response = f"/captura/{cid}"
+                    audio_path_response = await procesar_salida_de_voz(texto_final, origen)
+                    return ChatResponse(
+                        response=texto_final,
+                        image_path=image_path_response,
+                        audio_path=audio_path_response,
+                    )
+                # DESCARTADA_POR_NUEVO_MENSAJE: limpiar y continuar flujo normal
+                gestor_estado_conversacional.limpiar_desambiguacion(origen)
+            snap_inicial = gestor_estado_conversacional.obtener_instantanea(origen)
+
         # 1. REPETICIÓN SEGURA DE ACCIÓN PREVIA
         if intencion == "REPETICION_ACCION":
-            accion_rep = acciones_locales_recientes.get(origen)
+            accion_rep = snap_inicial.accion_reciente
             if accion_rep is not None and accion_rep.comando in ("memoria_guardar", "memoria_olvidar", "memoria_consultar"):
-                exito_rep, resp_rep = await ejecutar_trabajo_runtime(
-                    "SQLite",
-                    f"repetición {accion_rep.comando}",
-                    ejecutar_en_hilo,
-                    procesar_repeticion_accion,
-                    origen=origen,
-                )
+                if accion_rep.resultado.estado == EstadoResultado.PENDING:
+                    resp_rep = "La orden anterior todavía se está iniciando en el sistema, Keric. Por favor espera a que termine de cargar."
+                else:
+                    args_rep = accion_rep.args_copia()
+                    res_raw = await ejecutar_trabajo_runtime(
+                        "SQLite",
+                        f"repetición {accion_rep.comando}",
+                        ejecutar_en_hilo,
+                        ejecutar_comando_local,
+                        accion_rep.comando,
+                        args_rep,
+                    )
+                    res_norm = normalizar_resultado(res_raw, accion_rep.comando)
+                    gestor_estado_conversacional.registrar_accion_local(
+                        origen, accion_rep.comando, args_rep, res_norm
+                    )
+                    resp_rep = respuesta_local(accion_rep.comando, args_rep, res_norm)
             else:
                 exito_rep, resp_rep = procesar_repeticion_accion(origen=origen)
             registro["ruta"] = "repeticion"
@@ -5550,7 +5678,7 @@ async def _procesar_mensaje(
             ).strip()
 
             if sub_msg:
-                acc_prev = acciones_locales_recientes.get(origen)
+                acc_prev = snap_inicial.accion_reciente
                 if acc_prev and acc_prev.comando in ("abrir_aplicacion", "cerrar_aplicacion"):
                     app_res = resolver_app(sub_msg)
                     if app_res:
@@ -5558,8 +5686,8 @@ async def _procesar_mensaje(
                         args_corr = {"app_name": sub_msg}
                         res_corr = ejecutar_comando_local(cmd_corr, args_corr)
                         res_norm = normalizar_resultado(res_corr, cmd_corr)
-                        acciones_locales_recientes[origen] = AccionLocalReciente(
-                            comando=cmd_corr, args=args_corr, resultado=res_norm, timestamp=time.monotonic(), origen=origen
+                        gestor_estado_conversacional.registrar_accion_local(
+                            origen, cmd_corr, args_corr, res_norm
                         )
                         texto_resp = f"Entendido, abro {sub_msg}." if cmd_corr == "abrir_aplicacion" else f"Entendido, cierro {sub_msg}."
                         audio_path_response = await procesar_salida_de_voz(texto_resp, origen)
@@ -5568,28 +5696,95 @@ async def _procesar_mensaje(
                 mensaje_usuario = sub_msg
 
         # 3. CONSULTA SOBRE ACCIÓN PENDING EN PROGRESO
-        accion_reciente = acciones_locales_recientes.get(origen)
-        if intencion == "SEGUIMIENTO_ESTADO" and accion_reciente and getattr(accion_reciente.resultado, "estado", None) == EstadoResultado.PENDING:
+        if intencion == "SEGUIMIENTO_ESTADO" and snap_inicial.fase == FaseConversacional.ACCION_EN_PROGRESO:
             texto_resp = "La orden fue emitida y la ventana se encuentra cargando en segundo plano."
             audio_path_response = await procesar_salida_de_voz(texto_resp, origen)
             return ChatResponse(response=texto_resp, audio_path=audio_path_response)
 
         # 4. GESTIÓN DE EXPIRACIÓN COLD Y ANÁFORAS EN FRÍO
-        turnos_origen = historiales_por_origen.get(origen, [])
-        turnos_activos = [t for t in turnos_origen if _calcular_edad(t.timestamp) <= 300.0]
-        historiales_por_origen[origen] = turnos_activos
-        if origen == "pc":
-            historial_chat.sincronizar_desde_turnos(turnos_activos)
-
-        tiene_accion_reciente = (accion_reciente is not None and (_calcular_edad(accion_reciente.timestamp) <= 120.0))
+        snap_act = gestor_estado_conversacional.obtener_instantanea(origen)
         if intencion in ("ANAFORA_CONVERSACIONAL", "SEGUIMIENTO_ESTADO", "SEGUIMIENTO_PROCEDIMIENTO"):
-            if not turnos_activos and not tiene_accion_reciente:
+            if (
+                not snap_act.turnos_calientes
+                and not snap_act.turnos_tibios
+                and snap_act.accion_reciente is None
+                and not snap_act.entidades_activas
+            ):
                 texto_resp = "No he hecho ninguna acción reciente, Keric. ¿A qué te refieres?"
                 audio_path_response = await procesar_salida_de_voz(texto_resp, origen)
                 return ChatResponse(response=texto_resp, audio_path=audio_path_response)
 
         # 2. ROUTER LOCAL
         comandos = router_local(mensaje_usuario, origen=origen)
+
+        # 2.0 Detección de órdenes contradictorias coordinadas en el texto
+        if not es_orden_negada(mensaje_usuario) and not es_pregunta_explicativa_o_hipotetica(mensaje_usuario):
+            conflicto_txt = detectar_conflicto_en_texto(
+                mensaje_usuario,
+                origen,
+                dispositivos_bt=DISPOSITIVOS_BLUETOOTH,
+            )
+            if conflicto_txt is not None:
+                gestor_estado_conversacional.fijar_desambiguacion(origen, conflicto_txt)
+                registro["ruta"] = "desambiguacion"
+                registro["acciones"] = []
+                audio_path_response = await procesar_salida_de_voz(conflicto_txt.pregunta, origen)
+                return ChatResponse(response=conflicto_txt.pregunta, audio_path=audio_path_response)
+
+        # 2.1 Aclaración Bluetooth -> registrar desambiguación multiturno estructurada
+        if (
+            len(comandos) == 1
+            and comandos[0][0] == "charla"
+            and isinstance(comandos[0][1], dict)
+            and comandos[0][1].get("tipo") in ("aclaracion_bt_desconectar", "aclaracion_bt_conectar")
+        ):
+            accion_bt = "desconectar" if comandos[0][1]["tipo"] == "aclaracion_bt_desconectar" else "conectar"
+            pend_bt = construir_desambiguacion_bluetooth(accion_bt, DISPOSITIVOS_BLUETOOTH, origen)
+            gestor_estado_conversacional.fijar_desambiguacion(origen, pend_bt)
+            registro["ruta"] = "desambiguacion"
+            registro["acciones"] = []
+            audio_path_response = await procesar_salida_de_voz(pend_bt.pregunta, origen)
+            return ChatResponse(response=pend_bt.pregunta, audio_path=audio_path_response)
+
+        # 2.2 Detección de comandos contradictorios en la misma frase
+        if len(comandos) >= 2:
+            conflicto = detectar_conflicto_comandos(comandos, origen)
+            if conflicto is not None:
+                gestor_estado_conversacional.fijar_desambiguacion(origen, conflicto)
+                registro["ruta"] = "desambiguacion"
+                registro["acciones"] = []
+                audio_path_response = await procesar_salida_de_voz(conflicto.pregunta, origen)
+                return ChatResponse(response=conflicto.pregunta, audio_path=audio_path_response)
+
+        # 2.3 Referentes contextuales y ambigüedad directa cuando el router no resolvió comando
+        if not comandos and not es_orden_negada(mensaje_usuario) and not es_pregunta_explicativa_o_hipotetica(mensaje_usuario):
+            estado_ref, cmds_ref, desamb_ref = resolver_referente_contextual(mensaje_usuario, snap_act)
+            if estado_ref == "RESUELTA":
+                registro["ruta"] = "router"
+                registro["acciones"] = [[n, a] for n, a in cmds_ref]
+                resultados = await ejecutar_comandos_locales_async(cmds_ref, origen=origen)
+                texto_final = resumir_resultados_locales(resultados)
+                audio_path_response = await procesar_salida_de_voz(texto_final, origen)
+                return ChatResponse(response=texto_final, audio_path=audio_path_response)
+            if estado_ref == "AMBIGUA" and desamb_ref is not None:
+                gestor_estado_conversacional.fijar_desambiguacion(origen, desamb_ref)
+                registro["ruta"] = "desambiguacion"
+                registro["acciones"] = []
+                audio_path_response = await procesar_salida_de_voz(desamb_ref.pregunta, origen)
+                return ChatResponse(response=desamb_ref.pregunta, audio_path=audio_path_response)
+
+            desamb_dir = detectar_ambiguedad_directa(
+                mensaje_usuario,
+                snap_act,
+                dispositivos_bt=DISPOSITIVOS_BLUETOOTH,
+                resolver_app_fn=resolver_app,
+            )
+            if desamb_dir is not None:
+                gestor_estado_conversacional.fijar_desambiguacion(origen, desamb_dir)
+                registro["ruta"] = "desambiguacion"
+                registro["acciones"] = []
+                audio_path_response = await procesar_salida_de_voz(desamb_dir.pregunta, origen)
+                return ChatResponse(response=desamb_dir.pregunta, audio_path=audio_path_response)
 
         # Datos que Keric cuenta al pasar ("estoy aprendiendo Flutter"):
         # se guardan sin interrumpir lo que sea que pidió.
@@ -5685,17 +5880,13 @@ async def _procesar_mensaje(
             mensajes_llm.append(LLMMessage.system(recuerdos))
 
         # Incorporar turnos conversacionales activos según ventana HOT o WARM
-        for t in turnos_activos:
-            edad = _calcular_edad(t.timestamp)
-            if edad <= 60.0:
-                # HOT: siempre se incluye
+        for t in snap_act.turnos_calientes:
+            mensajes_llm.append(LLMMessage.user(t.usuario))
+            mensajes_llm.append(LLMMessage.assistant(t.asistente))
+        if intencion in ("ANAFORA_CONVERSACIONAL", "CORRECCION_USUARIO", "SEGUIMIENTO_ESTADO", "SEGUIMIENTO_PROCEDIMIENTO"):
+            for t in snap_act.turnos_tibios:
                 mensajes_llm.append(LLMMessage.user(t.usuario))
                 mensajes_llm.append(LLMMessage.assistant(t.asistente))
-            elif edad <= 300.0:
-                # WARM: solo si hay intención anafórica o de seguimiento
-                if intencion in ("ANAFORA_CONVERSACIONAL", "CORRECCION_USUARIO", "SEGUIMIENTO_ESTADO", "SEGUIMIENTO_PROCEDIMIENTO"):
-                    mensajes_llm.append(LLMMessage.user(t.usuario))
-                    mensajes_llm.append(LLMMessage.assistant(t.asistente))
 
         # Mensaje actual del usuario SIEMPRE al final:
         mensajes_llm.append(LLMMessage.user(mensaje_usuario))
@@ -5779,7 +5970,7 @@ async def _procesar_mensaje(
                 if fn_name == "control_energia":
                     accion = fn_args.get("accion")
                     if accion in ("apagar", "reiniciar"):
-                        memoria_contexto.fijar_confirmacion({"accion": accion}, origen=origen)
+                        memoria_contexto.fijar_confirmacion({"accion": accion}, origen=origen, comando="energia")
                         fn_name = "confirmar_accion"
                         resultado = ejecutar_comando_local(
                             "confirmar_accion", {"accion": accion}
@@ -5817,11 +6008,6 @@ async def _procesar_mensaje(
                 else:
                     resultado = "Error: Herramienta no encontrada."
 
-                if fn_name == "info_cancion" and resultado.startswith("Actualmente está sonando:"):
-                    memoria_contexto["cancion"] = resultado.replace(
-                        "Actualmente está sonando:", ""
-                    ).strip()
-
                 if fn_name == "tomar_captura":
                     captura_id_groq = getattr(resultado, "evidencia", {}).get("captura_id") or (
                         str(resultado).split(":", 1)[1] if str(resultado).startswith("CAPTURA_LISTA") else None
@@ -5841,7 +6027,7 @@ async def _procesar_mensaje(
                     fn_name = "respuesta_busqueda"
 
                 resultados_tool.append((fn_name, fn_args, resultado))
-                memoria_contexto.fijar_ultimo_resultado(str(resultado), origen=origen)
+                gestor_estado_conversacional.registrar_resultado_herramienta(origen, fn_name, resultado)
 
             partes_texto = []
             for nombre, args, res in resultados_tool:
@@ -5872,13 +6058,7 @@ async def _procesar_mensaje(
                 texto_final = "No pude realizar esa acción porque no se ejecutó ninguna herramienta en el sistema."
 
         # 6. MEMORIA / COMMIT ATÓMICO DEL TURNO
-        nuevo_turno = TurnoConversacion(usuario=mensaje_usuario, asistente=texto_final, timestamp=time.monotonic())
-        historiales_por_origen[origen].append(nuevo_turno)
-        if len(historiales_por_origen[origen]) > MAX_TURNOS:
-            historiales_por_origen[origen] = historiales_por_origen[origen][-MAX_TURNOS:]
-
-        if origen == "pc":
-            historial_chat.sincronizar_desde_turnos(historiales_por_origen["pc"])
+        gestor_estado_conversacional.registrar_turno(origen, mensaje_usuario, texto_final)
 
         if not response.tool_calls or any(
             nombre == "respuesta_busqueda" for nombre, _, _ in resultados_tool
@@ -6079,5 +6259,6 @@ app.include_router(router_audio)
 
 if __name__ == "__main__":
     import uvicorn
-    print("Iniciando Madeline FastAPI en http://0.0.0.0:8000")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    host_bind = resolver_host_servidor()
+    print(f"Iniciando Madeline FastAPI en http://{host_bind}:8000")
+    uvicorn.run(app, host=host_bind, port=8000)

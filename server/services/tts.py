@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -91,6 +92,28 @@ def asegurar_carpeta_audios(ruta: str = CARPETA_AUDIOS) -> str:
 
     os.chmod(ruta, 0o700)
     return ruta
+
+
+PATRON_NOMBRE_AUDIO = re.compile(r"^respuesta_madeline_[0-9a-f]{12}\.mp3$")
+
+
+def resolver_ruta_audio_telefono(nombre: str, carpeta: str = CARPETA_AUDIOS) -> Optional[str]:
+    """Valida estrictamente el nombre del audio, rechaza symlinks y verifica contención."""
+    if not isinstance(nombre, str) or not PATRON_NOMBRE_AUDIO.fullmatch(nombre):
+        return None
+    try:
+        carpeta_real = os.path.realpath(carpeta)
+        ruta_candidata = os.path.join(carpeta, nombre)
+        if os.path.islink(ruta_candidata):
+            return None
+        ruta_real = os.path.realpath(ruta_candidata)
+        if os.path.commonpath([carpeta_real, ruta_real]) != carpeta_real:
+            return None
+        if not os.path.isfile(ruta_real):
+            return None
+        return ruta_real
+    except (OSError, ValueError):
+        return None
 
 
 def _crear_archivo_seguro(prefijo: str = "respuesta_madeline_pc_", extension: str = ".mp3") -> str:

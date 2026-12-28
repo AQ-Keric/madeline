@@ -1259,7 +1259,7 @@ class TestSeleccionRuntime(unittest.TestCase):
     def test_ollama_sin_clave_inicia_y_groq_falla_en_sus_modalidades(self):
         with mock.patch.dict(os.environ, {"MADELINE_LLM_PROVIDER": "ollama"}):
             os.environ.pop("GROQ_API_KEY", None)
-            with TestClient(servidor.app) as cliente:
+            with TestClient(servidor.app, client=("127.0.0.1", 50000)) as cliente:
                 conversacion = servidor.obtener_llm_provider()
                 self.assertEqual(conversacion.nombre, "ollama")
                 self.assertEqual(servidor.obtener_vision_provider().nombre, "groq")
