@@ -44,7 +44,7 @@ from ..exceptions import (
 )
 
 DEFAULT_MODEL = "openai/gpt-oss-120b"
-DEFAULT_VISION_MODEL = "qwen/qwen3.6-27b"
+DEFAULT_VISION_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_MAX_RETRIES = 1
 

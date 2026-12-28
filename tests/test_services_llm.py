@@ -4,7 +4,7 @@ Cubre:
 1. Contratos neutrales y tipado (LLMRole, LLMMessage, LLMToolDefinition, LLMToolChoice,
    LLMRequest, LLMResponse, LLMToolCall, validaciones estrictas y ausencia de dependencias Groq).
 2. Configuración histórica del adaptador Groq (modelo por defecto 'openai/gpt-oss-120b',
-   visión 'qwen/qwen3.6-27b', timeout 20s, max_retries 1, inicialización perezosa).
+   visión 'qwen/qwen3.8-27b', timeout 20s, max_retries 1, inicialización perezosa).
 3. Conversión de estructuras neutrales a payload Groq y generación de texto.
 4. Soporte y mapeo de tool calls (un tool call, múltiples, argumentos inválidos).
 5. Análisis multimodal de visión (validación estricta de PNG/JPG/JPEG antes de cliente,
@@ -676,7 +676,7 @@ class TestGroqProviderInit(unittest.IsolatedAsyncioTestCase):
 
     def test_modelo_vision_predeterminado(self):
         provider = GroqProvider(api_key="gsk_test")
-        self.assertEqual(provider.default_vision_model, "qwen/qwen3.6-27b")
+        self.assertEqual(provider.default_vision_model, "qwen/qwen3.8-27b")
 
     def test_timeout_y_retries_predeterminados(self):
         provider = GroqProvider(api_key="gsk_test")
@@ -1101,7 +1101,7 @@ class TestGroqProviderVision(unittest.IsolatedAsyncioTestCase):
         await provider.analizar_vision(b"dummy", "png", "test")
 
         _, kwargs = mock_client.chat.completions.create.call_args
-        self.assertEqual(kwargs["model"], "qwen/qwen3.6-27b")
+        self.assertEqual(kwargs["model"], "qwen/qwen3.8-27b")
         self.assertEqual(kwargs["temperature"], 0.3)
         self.assertEqual(kwargs["max_completion_tokens"], 300)
         self.assertEqual(kwargs["reasoning_effort"], "none")
