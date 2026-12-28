@@ -52,6 +52,7 @@ from services import hyprland  # noqa: E402
 from services import tts as _tts  # noqa: E402
 
 from services.llm import (
+    GeminiProvider,
     LLMConfigurationError,
     LLMError,
     LLMMessage,
@@ -76,6 +77,7 @@ from core.runtime import MadelineRuntime, PresupuestoCierre, ejecutar_en_hilo, t
 
 _cierres_groq_pendientes = set()
 _streams_groq_pendientes = set()
+_clientes_groq_pendientes_retiro = set()
 _lock_cierres_groq = threading.Lock()
 
 
@@ -83,6 +85,7 @@ def _reintentar_cierres_groq():
     with _lock_cierres_groq:
         pendientes = tuple(_cierres_groq_pendientes)
         streams = tuple(_streams_groq_pendientes)
+        retiros = tuple(_clientes_groq_pendientes_retiro)
     errores = []
     for propietario in streams:
         try:
@@ -92,6 +95,15 @@ def _reintentar_cierres_groq():
     for propietario in pendientes:
         try:
             propietario.descartar()
+        except Exception as exc:
+            errores.append(exc)
+    for cliente in retiros:
+        prestamos = cliente._prestamos_madeline
+        try:
+            if prestamos.sellar_transferencia(necesaria=False):
+                prestamos.descartar()
+                with _lock_cierres_groq:
+                    _clientes_groq_pendientes_retiro.discard(cliente)
         except Exception as exc:
             errores.append(exc)
     if errores:
@@ -482,7 +494,7 @@ def _crear_proveedores(*, configuracion, cliente_compat=None):
         conversacion = crear_proveedor_llm(
             nombre, groq_client=cliente, groq_usar_entorno=False, register_atexit=False
         )
-        vision = conversacion if nombre == "groq" else crear_proveedor_llm(
+        vision = conversacion if nombre in ("groq", "gemini") else crear_proveedor_llm(
             "groq", groq_client=cliente, groq_usar_entorno=False
         )
         stt = GroqSTTProvider(
@@ -595,19 +607,104 @@ class _BloqueoPublicacion:
 
 
 _lock_proveedores = _BloqueoPublicacion()
+_lock_gemini_pendientes = threading.Lock()
+_gemini_pendientes_cierre: list[GeminiProvider] = []
+
+
+def _encolar_gemini_cierre(prov: GeminiProvider) -> None:
+    cliente = getattr(prov, "_owned_client", None)
+    if cliente is None or cliente.is_closed:
+        return
+    with _lock_gemini_pendientes:
+        if prov not in _gemini_pendientes_cierre:
+            _gemini_pendientes_cierre.append(prov)
+
+
+def _extraer_gemini_pendientes() -> tuple[GeminiProvider, ...]:
+    with _lock_gemini_pendientes:
+        pendientes = tuple(_gemini_pendientes_cierre)
+        _gemini_pendientes_cierre.clear()
+        return pendientes
+
+
+def _drenar_gemini_pendientes_sync() -> None:
+    pendientes = _extraer_gemini_pendientes()
+    if not pendientes:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    for prov in pendientes:
+        cliente = getattr(prov, "_owned_client", None)
+        if cliente is None or cliente.is_closed:
+            continue
+        if loop is None:
+            try:
+                asyncio.run(prov.aclose())
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("No se pudo cerrar GeminiProvider compatible: %s", exc)
+                if not isinstance(exc, RuntimeError):
+                    _encolar_gemini_cierre(prov)
+            continue
+
+        def _observar_cierre(fin, p=prov):
+            if not fin.cancelled() and fin.exception() is not None:
+                exc = fin.exception()
+                import logging
+                logging.getLogger(__name__).warning(
+                    "Error al cerrar GeminiProvider compatible en background: %s",
+                    exc,
+                )
+                if not isinstance(exc, RuntimeError):
+                    _encolar_gemini_cierre(p)
+
+        try:
+            tarea = loop.create_task(prov.aclose())
+            tarea.add_done_callback(_observar_cierre)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("No se pudo agendar cierre de GeminiProvider compatible: %s", exc)
+            if not isinstance(exc, RuntimeError):
+                _encolar_gemini_cierre(prov)
+
+
+async def _drenar_gemini_pendientes_async() -> None:
+    pendientes = _extraer_gemini_pendientes()
+    for prov in pendientes:
+        cliente = getattr(prov, "_owned_client", None)
+        if cliente is None or cliente.is_closed:
+            continue
+        try:
+            await prov.aclose()
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("No se pudo cerrar GeminiProvider compatible (async): %s", exc)
+            if not isinstance(exc, RuntimeError):
+                _encolar_gemini_cierre(prov)
 
 
 @atexit.register
 def _cerrar_fachada_compatible():
     global _proveedores_compatibles
-    _reintentar_cierres_groq()
-    with _lock_proveedores:
-        anterior = _proveedores_compatibles
+    anterior = None
+    try:
+        try:
+            _reintentar_cierres_groq()
+        finally:
+            with _lock_proveedores:
+                anterior = _proveedores_compatibles
+                if anterior is not None and isinstance(anterior.conversacion, GeminiProvider):
+                    _encolar_gemini_cierre(anterior.conversacion)
+                if anterior is not None and anterior.cliente_groq is not None:
+                    anterior.cliente_groq._prestamos_madeline.sellar_transferencia()
+                _proveedores_compatibles = None
         if anterior is not None and anterior.cliente_groq is not None:
-            anterior.cliente_groq._prestamos_madeline.sellar_transferencia()
-        _proveedores_compatibles = None
-    if anterior is not None and anterior.cliente_groq is not None:
-        anterior.cliente_groq._prestamos_madeline.descartar()
+            anterior.cliente_groq._prestamos_madeline.descartar()
+    finally:
+        _drenar_gemini_pendientes_sync()
 
 
 def _runtime_activo():
@@ -626,10 +723,23 @@ def _resolver_proveedores_bajo_bloqueo():
             "Ollama requiere que el servidor haya iniciado su ciclo de vida.", provider="ollama"
         )
     if _proveedores_compatibles is not None:
-        cliente = _proveedores_compatibles.cliente_groq
-        if cliente is not None and cliente.is_closed():
-            cliente._prestamos_madeline.descartar()
+        if _proveedores_compatibles.conversacion.nombre != configuracion.nombre:
+            if isinstance(_proveedores_compatibles.conversacion, GeminiProvider):
+                _encolar_gemini_cierre(_proveedores_compatibles.conversacion)
+            cliente = _proveedores_compatibles.cliente_groq
+            if cliente is not None:
+                prestamos = cliente._prestamos_madeline
+                if prestamos.sellar_transferencia(necesaria=False):
+                    prestamos.descartar()
+                else:
+                    with _lock_cierres_groq:
+                        _clientes_groq_pendientes_retiro.add(cliente)
             _proveedores_compatibles = None
+        else:
+            cliente = _proveedores_compatibles.cliente_groq
+            if cliente is not None and cliente.is_closed():
+                cliente._prestamos_madeline.descartar()
+                _proveedores_compatibles = None
     if _proveedores_compatibles is None:
         _proveedores_compatibles = _crear_proveedores(configuracion=configuracion)
     return _proveedores_compatibles
@@ -637,12 +747,16 @@ def _resolver_proveedores_bajo_bloqueo():
 
 def _proveedores():
     with _lock_proveedores:
-        return _resolver_proveedores_bajo_bloqueo()
+        resultado = _resolver_proveedores_bajo_bloqueo()
+    _drenar_gemini_pendientes_sync()
+    return resultado
 
 
 async def _proveedores_async():
     async with _lock_proveedores:
-        return _resolver_proveedores_bajo_bloqueo()
+        resultado = _resolver_proveedores_bajo_bloqueo()
+    await _drenar_gemini_pendientes_async()
+    return resultado
 
 
 def _exigir_cliente_groq(proveedores):
@@ -769,9 +883,18 @@ def _iniciar_runtime(aplicacion, *, registrar=None):
     sellado = prestamos is not None and prestamos.sellar_transferencia(
         necesaria=configuracion.nombre == "groq"
     )
-    if configuracion.nombre == "ollama" and not sellado:
+    if configuracion.nombre != "groq" and not sellado:
         gestionar_anterior = False
         anterior = None
+    if not gestionar_anterior and compatibles is not None:
+        if isinstance(compatibles.conversacion, GeminiProvider):
+            _encolar_gemini_cierre(compatibles.conversacion)
+            _proveedores_compatibles = None
+        if compatibles.cliente_groq is not None and not sellado:
+            with _lock_cierres_groq:
+                _clientes_groq_pendientes_retiro.add(compatibles.cliente_groq)
+    elif gestionar_anterior and compatibles is not None and isinstance(compatibles.conversacion, GeminiProvider):
+        _encolar_gemini_cierre(compatibles.conversacion)
     adoptar = anterior if sellado and anterior.api_key == configuracion.clave else None
     proveedores = runtime = None
     try:
@@ -836,6 +959,13 @@ def _construir_runtime(presupuesto, proveedores):
             await asyncio.to_thread(proveedores.cliente_groq.close)
             return True
         recursos["Groq"] = cerrar_groq
+    if isinstance(proveedores.conversacion, GeminiProvider):
+        gemini = proveedores.conversacion
+
+        async def cerrar_gemini(_plazo):
+            await gemini.aclose()
+            return True
+        recursos["Gemini"] = cerrar_gemini
     if local is not None:
         async def cerrar_transporte_ollama(plazo):
             # La unidad y el transporte comparten los consumidores de inferencia.
@@ -953,6 +1083,7 @@ async def lifespan(aplicacion):
         try:
             async with _lock_proveedores:
                 runtime = _iniciar_runtime(aplicacion, registrar=registrar)
+            await _drenar_gemini_pendientes_async()
             contexto.enter_context(runtime.observar_senales_del_servidor())
             if __name__ == "__main__":
                 memoria.iniciar_relleno_existente()
@@ -1566,7 +1697,7 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
     global ULTIMA_CAPTURA_ANALISIS
     ULTIMA_CAPTURA_ANALISIS = None
     runtime = _runtime_activo()
-    if runtime is not None and runtime.proveedores.cliente_groq is None:
+    if runtime is not None and runtime.proveedores.vision.nombre == "groq" and runtime.proveedores.cliente_groq is None:
         return Resultado(
             ok=False,
             mensaje="No pude analizar la pantalla: falta configurar GROQ_API_KEY para visión.",
@@ -1630,6 +1761,7 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
             estado=EstadoResultado.FAILURE,
         )
 
+    prov = None
     try:
         def _leer_imagen() -> bytes:
             with open(ruta, "rb") as f:
@@ -1639,8 +1771,9 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
         extension = "jpeg" if ruta.endswith(".jpg") else "png"
 
         prov = await obtener_vision_provider_async()
+        recurso_vision = "Gemini" if prov.nombre == "gemini" else "Groq"
         texto_respuesta = await ejecutar_trabajo_runtime(
-            "Groq", "visión", prov.analizar_vision,
+            recurso_vision, "visión", prov.analizar_vision,
             imagen_bytes=imagen_bytes,
             extension=extension,
             pregunta=pregunta,
@@ -1689,9 +1822,14 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
                 os.remove(ruta)
             except Exception:
                 pass
+        mensaje_sin_cuota = (
+            MENSAJE_SIN_CUOTA_GEMINI
+            if prov is not None and prov.nombre == "gemini"
+            else MENSAJE_SIN_CUOTA
+        )
         return Resultado(
             ok=False,
-            mensaje="Keric, me quedé sin cuota de Groq por ahora. Las órdenes directas siguen funcionando; las preguntas tendrán que esperar un ratito.",
+            mensaje=mensaje_sin_cuota,
             evidencia={"captura_id": captura_id, "error": str(e), "tipo_error": "rate_limit"},
             estado=EstadoResultado.FAILURE,
         )
@@ -5270,7 +5408,7 @@ async def llamar_groq(parametros: dict):
 
 
 async def _generar_con_proveedor(proveedor, solicitud):
-    recurso = "ollama" if proveedor.nombre == "ollama" else "Groq"
+    recurso = "ollama" if proveedor.nombre == "ollama" else ("Gemini" if proveedor.nombre == "gemini" else "Groq")
     return await ejecutar_trabajo_runtime(recurso, "conversación LLM", proveedor.generar_respuesta, solicitud)
 
 
@@ -5312,13 +5450,19 @@ MENSAJE_SIN_CUOTA = (
     "siguen funcionando; las preguntas tendrán que esperar un ratito."
 )
 
+MENSAJE_SIN_CUOTA_GEMINI = (
+    "Keric, me quedé sin cuota de Gemini por ahora. Las órdenes directas "
+    "siguen funcionando; las preguntas tendrán que esperar un ratito."
+)
 
-async def responder_sin_cuota(origen: str) -> ChatResponse:
+
+async def responder_sin_cuota(origen: str, proveedor_nombre: str = "groq") -> ChatResponse:
     # Con commit diferido, el mensaje actual no se incorpora al historial
-    # antes de una respuesta exitosa de Groq, por lo que no requiere pop().
-    print(f"[Madeline] {MENSAJE_SIN_CUOTA}")
-    audio = await procesar_salida_de_voz(MENSAJE_SIN_CUOTA, origen)
-    return ChatResponse(response=MENSAJE_SIN_CUOTA, audio_path=audio)
+    # antes de una respuesta exitosa del proveedor, por lo que no requiere pop().
+    mensaje = MENSAJE_SIN_CUOTA_GEMINI if proveedor_nombre == "gemini" else MENSAJE_SIN_CUOTA
+    print(f"[Madeline] {mensaje}")
+    audio = await procesar_salida_de_voz(mensaje, origen)
+    return ChatResponse(response=mensaje, audio_path=audio)
 
 
 # Todas las conversaciones, una por línea (JSON), para revisar después
@@ -5925,7 +6069,7 @@ async def _procesar_mensaje(
             if proveedor.nombre == "ollama":
                 raise HTTPException(status_code=429, detail="Ollama no puede aceptar más solicitudes ahora.")
             registro["ruta"] = "sin_cuota"
-            return await responder_sin_cuota(origen)
+            return await responder_sin_cuota(origen, proveedor.nombre)
         except LLMTimeoutError as e:
             print(f"[!] Timeout del proveedor LLM: {e}")
             raise HTTPException(status_code=504, detail=f"Tiempo de espera agotado al contactar con la IA: {e}")
@@ -5945,7 +6089,7 @@ async def _procesar_mensaje(
                 if proveedor.nombre == "ollama":
                     raise HTTPException(status_code=429, detail="Ollama no puede aceptar más solicitudes ahora.")
                 registro["ruta"] = "sin_cuota"
-                return await responder_sin_cuota(origen)
+                return await responder_sin_cuota(origen, proveedor.nombre)
             except LLMTimeoutError as e2:
                 print(f"[!] Timeout en reintento del proveedor LLM: {e2}")
                 raise HTTPException(status_code=504, detail=f"Tiempo de espera agotado al contactar con la IA: {e2}")

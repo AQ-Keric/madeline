@@ -3,7 +3,8 @@
 Provee la interfaz común LLMProvider, modelos de dominio LLMMessage, LLMRole,
 LLMToolDefinition, LLMToolChoice, LLMRequest, LLMResponse y LLMToolCall,
 la jerarquía canónica de excepciones, el coordinador local OllamaCoordinator,
-la fábrica crear_proveedor_llm y adaptadores concretos (GroqProvider, OllamaProvider).
+la fábrica crear_proveedor_llm y adaptadores concretos (GroqProvider, OllamaProvider,
+GeminiProvider).
 """
 
 from .base import (
@@ -35,6 +36,7 @@ from .exceptions import (
     LLMValidationError,
 )
 from .factory import crear_proveedor_llm
+from .providers.gemini import GeminiPerfil, GeminiProvider
 from .providers.groq import GroqProvider
 from .providers.ollama import OllamaProvider
 from .providers.ollama_lifecycle import OllamaServerManager
@@ -50,6 +52,8 @@ __all__ = [
     "LLMToolChoice",
     "LLMToolChoiceMode",
     "GroqProvider",
+    "GeminiProvider",
+    "GeminiPerfil",
     "OllamaProvider",
     "OllamaServerManager",
     "OllamaCoordinator",
