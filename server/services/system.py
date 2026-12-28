@@ -1,9 +1,12 @@
 """Servicio de telemetría de hardware, sensores del sistema y control de energía."""
 
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 # Estado interno de muestreo de CPU
 _MUESTRA_CPU: Optional[Tuple[float, int, int]] = None  # (momento_muestra, total, inactivo)
@@ -159,6 +162,121 @@ def leer_sensores() -> Dict[str, Any]:
         "cpu_temp": cpu_temp,
         "gpu_uso": gpu_uso,
         "gpu_temp": gpu_temp,
+    }
+
+
+def estado_sistema_detallado(
+    rutas_raiz: Optional[Sequence[Path | str]] = None,
+    *,
+    sensores_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    resource_manager: Any = None,
+    disk_usage_fn: Optional[Callable[[Any], Any]] = None,
+) -> Dict[str, Any]:
+    """Combina sensores, espacio en discos autorizados y estado de ResourceManager."""
+    sensores = (sensores_fn or leer_sensores)()
+
+    if rutas_raiz is None:
+        try:
+            from services.archivos import obtener_raices_autorizadas
+        except ModuleNotFoundError as error:
+            if error.name not in ("services", "services.archivos", "archivos"):
+                raise
+            try:
+                from server.services.archivos import obtener_raices_autorizadas
+            except ModuleNotFoundError as error_srv:
+                if error_srv.name not in ("server", "server.services", "server.services.archivos"):
+                    raise
+                obtener_raices_autorizadas = None  # type: ignore[assignment]
+        raices = obtener_raices_autorizadas() if obtener_raices_autorizadas is not None else ()
+    else:
+        raices = tuple(rutas_raiz)
+
+    usar_disk_usage = disk_usage_fn or shutil.disk_usage
+    discos: list[Dict[str, Any]] = []
+    devs_vistos: set[Any] = set()
+    for ruta in raices:
+        ruta_str = str(ruta)
+        try:
+            clave_dev: Any = os.stat(ruta_str).st_dev
+        except OSError:
+            clave_dev = ruta_str
+        if clave_dev in devs_vistos:
+            continue
+        try:
+            uso = usar_disk_usage(ruta_str)
+        except OSError:
+            continue
+        devs_vistos.add(clave_dev)
+        total_bytes = float(uso.total)
+        libre_gb = round(float(uso.free) / (1024 ** 3), 2)
+        total_gb = round(total_bytes / (1024 ** 3), 2)
+        usado_pct = round((float(uso.used) / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
+        discos.append({
+            "ruta": ruta_str,
+            "libre_gb": libre_gb,
+            "total_gb": total_gb,
+            "usado_pct": usado_pct,
+        })
+
+    rm = resource_manager
+    if rm is None:
+        try:
+            from services.resource_manager import obtener_resource_manager
+        except ModuleNotFoundError as error:
+            if error.name not in ("services", "services.resource_manager", "resource_manager"):
+                raise
+            try:
+                from server.services.resource_manager import obtener_resource_manager
+            except ModuleNotFoundError as error_srv:
+                if error_srv.name not in ("server", "server.services", "server.services.resource_manager"):
+                    raise
+                obtener_resource_manager = None  # type: ignore[assignment]
+        if obtener_resource_manager is not None:
+            try:
+                rm = obtener_resource_manager()
+            except Exception:
+                rm = None
+
+    if rm is None:
+        recursos: Dict[str, Any] = {
+            "perfil_activo": "DESCONOCIDO",
+            "en_juego": False,
+            "motivo": "no_disponible",
+        }
+    else:
+        if hasattr(rm, "perfil_activo"):
+            perfil_raw = getattr(rm, "perfil_activo", "DEFAULT")
+        elif callable(getattr(rm, "obtener_perfil", None)):
+            try:
+                perfil_raw = rm.obtener_perfil()
+            except Exception:
+                perfil_raw = "DEFAULT"
+        else:
+            perfil_raw = "DEFAULT"
+        perfil_val = str(getattr(perfil_raw, "value", getattr(perfil_raw, "name", perfil_raw)))
+        es_juego_fn = getattr(rm, "es_perfil_juego", None)
+        if callable(es_juego_fn):
+            try:
+                en_juego = bool(es_juego_fn(perfil_val))
+            except Exception:
+                en_juego = False
+        else:
+            perfil_norm = perfil_val.strip().lower()
+            en_juego = (
+                perfil_norm in {"juego", "modo juego", "modo_juego", "perfil_juego", "perfil_mmo", "game", "gaming"}
+                or "juego" in perfil_norm
+                or "gaming" in perfil_norm
+            )
+        recursos = {
+            "perfil_activo": perfil_val,
+            "en_juego": en_juego,
+            "motivo": "PERFIL_JUEGO" if en_juego else "OK",
+        }
+
+    return {
+        "sensores": sensores,
+        "discos": discos,
+        "recursos": recursos,
     }
 
 

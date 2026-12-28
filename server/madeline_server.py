@@ -22,6 +22,7 @@ import base64
 import unicodedata
 import uuid
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -33,7 +34,7 @@ from groq import Groq, RateLimitError, APITimeoutError
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
 from httpx import ReadError, SyncByteStream
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, ValidationError
 from resultado import EstadoResultado, PREFIJOS_ERROR_DEFAULT, Resultado, normalizar_resultado
 
 # ============================================================
@@ -48,8 +49,18 @@ import deck  # noqa: E402
 import agenda  # noqa: E402
 import recados  # noqa: E402
 import teclado_control  # noqa: E402
+from services import archivos  # noqa: E402
+from services import contexto_escritorio  # noqa: E402
 from services import hyprland  # noqa: E402
 from services import tts as _tts  # noqa: E402
+from services.resource_manager import obtener_resource_manager  # noqa: E402
+from tools import (  # noqa: E402
+    CatalogoTools,
+    EspecificacionTool,
+    NivelPermiso,
+    args_canonicos,
+    solicitar_confirmacion_conversacional,
+)
 
 from services.llm import (
     GeminiProvider,
@@ -1194,6 +1205,7 @@ info_cancion = _audio.info_cancion
 _leer_proc_stat = _system._leer_proc_stat
 uso_cpu = _system.uso_cpu
 leer_sensores = _system.leer_sensores
+estado_sistema_detallado = _system.estado_sistema_detallado
 control_energia = _system.control_energia
 
 CARPETA_BANDEJA = _screen.CARPETA_BANDEJA
@@ -1554,8 +1566,8 @@ def _gb(megas: int) -> str:
     return f"{megas / 1024:.1f}".replace(".", ",")
 
 
-def estado_sistema() -> str:
-    """Lee la memoria RAM, porcentaje de CPU y temperaturas para que Madeline hable."""
+def estado_sistema() -> Resultado:
+    """Lee la memoria RAM, porcentaje de CPU, temperaturas y estado detallado del sistema."""
     try:
         s = leer_sensores()
 
@@ -1569,14 +1581,29 @@ def estado_sistema() -> str:
         else:
             info_gpu = "La tarjeta de video dedicada está en reposo."
 
-        return (
+        texto = (
             f"Estado actual: RAM {_gb(s['ram_usada'])} gigas ocupadas de "
             f"{_gb(s['ram_total'])}. Procesador al {s['cpu_uso']:.0f}% "
             f"con una temperatura de {cpu_temp}. {info_gpu}"
         )
+        evidencia = estado_sistema_detallado(
+            sensores_fn=lambda: s,
+            resource_manager=obtener_resource_manager(),
+        )
+        return Resultado(
+            ok=True,
+            mensaje=texto,
+            evidencia=evidencia,
+            estado=EstadoResultado.SUCCESS,
+        )
 
     except Exception as e:
-        return f"No pude leer los sensores: {e}"
+        return Resultado(
+            ok=False,
+            mensaje=f"No pude leer los sensores: {e}",
+            evidencia={"error": str(e)},
+            estado=EstadoResultado.FAILURE,
+        )
 
 
 # Modelo con visión de Groq (actual al momento de escribir esto —
@@ -3536,6 +3563,201 @@ assert set(TOOLS_FUNCIONES) | {"control_energia"} == {
 
 
 # ============================================================
+# CATÁLOGO FORMAL DE HERRAMIENTAS (Stage 5 — U-5.2)
+# ============================================================
+
+_confirmacion_f01_activa: ContextVar[Optional[tuple[str, str]]] = ContextVar(
+    "confirmacion_f01_activa", default=None
+)
+
+
+class _ArgsBuscarArchivosRecientes(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    consulta: Optional[str] = None
+    categoria: Optional[str] = None
+    extension: Optional[str] = None
+    dias: Optional[int] = None
+    limite: int = 10
+
+
+class _ArgsAbrirArchivo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ruta: str
+
+
+class _ArgsMoverArchivo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    origen: str
+    destino: str
+
+
+class _ArgsDeshacerMovimientoArchivo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recibo_id: Optional[str] = None
+
+
+class _ArgsLeerContextoEscritorio(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    incluir_portapapeles: bool = True
+    max_chars_portapapeles: int = 2000
+
+
+_TOOLS_LEGACY_LECTURA: frozenset[str] = frozenset({
+    "info_cancion",
+    "reporte_clima",
+    "estado_sistema",
+    "tomar_captura",
+    "buscar_en_web",
+    "verificar_actualizaciones",
+    "analizar_pantalla",
+    "ver_recados",
+    "ver_agenda",
+})
+
+_TOOLS_LEGACY_F01: frozenset[str] = frozenset({
+    "control_energia",
+    "cerrar_todo",
+    "cerrar_aplicacion",
+})
+
+
+def _construir_catalogo_tools() -> CatalogoTools:
+    catalogo = CatalogoTools()
+
+    for definicion in tools:
+        fn = definicion["function"]
+        nombre = fn["name"]
+        descripcion = fn.get("description", "")
+        parametros = fn.get("parameters", {"type": "object", "properties": {}})
+
+        if nombre in _TOOLS_LEGACY_F01:
+            nivel = NivelPermiso.SENSIBLE_F01
+        elif nombre in _TOOLS_LEGACY_LECTURA:
+            nivel = NivelPermiso.LECTURA
+        else:
+            nivel = NivelPermiso.REVERSIBLE
+
+        if nombre == "control_energia":
+            def _ejecutor_energia(**kwargs: Any) -> Any:
+                return globals()["control_energia"](**kwargs)
+
+            ejecutor: Any = _ejecutor_energia
+        else:
+            def _ejecutor_legacy(_nombre: str = nombre, **kwargs: Any) -> Any:
+                return TOOLS_FUNCIONES[_nombre](**kwargs)
+
+            ejecutor = _ejecutor_legacy
+
+        catalogo.registrar(
+            EspecificacionTool(
+                nombre=nombre,
+                descripcion=descripcion,
+                parametros_schema=parametros,
+                nivel_permiso=nivel,
+                ejecutor=ejecutor,
+                pasa_mensaje_usuario=(nombre in TOOLS_CON_MENSAJE),
+                comando_confirmado="energia" if nombre == "control_energia" else None,
+            )
+        )
+
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="buscar_archivos_recientes",
+            descripcion="Busca archivos recientes en las carpetas autorizadas de descargas o archivos locales.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "consulta": {"type": "string", "description": "Texto a buscar en el nombre del archivo."},
+                    "categoria": {
+                        "type": "string",
+                        "enum": ["documentos", "imagenes", "videos", "musica", "audio", "comprimidos", "codigo", "instaladores"],
+                        "description": "Categoría o subcarpeta por tipo de archivo.",
+                    },
+                    "extension": {"type": "string", "description": "Extensión de archivo (p. ej. pdf, png)."},
+                    "dias": {"type": "integer", "description": "Antigüedad máxima en días."},
+                    "limite": {"type": "integer", "description": "Máximo de resultados (1 a 10)."},
+                },
+            },
+            nivel_permiso=NivelPermiso.LECTURA,
+            ejecutor=archivos.buscar_archivos_recientes,
+            modelo_args=_ArgsBuscarArchivosRecientes,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="abrir_archivo",
+            descripcion="Abre un archivo autorizado con xdg-open. Ejecutables o scripts requieren confirmación.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "ruta": {"type": "string", "description": "Ruta del archivo dentro de las carpetas autorizadas."},
+                },
+                "required": ["ruta"],
+            },
+            nivel_permiso=NivelPermiso.LECTURA,
+            ejecutor=archivos.abrir_archivo,
+            modelo_args=_ArgsAbrirArchivo,
+            requiere_confirmacion_dinamica=archivos.verificar_confirmacion_apertura,
+            acepta_confirmacion_interna=True,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="mover_archivo",
+            descripcion="Mueve un archivo dentro de carpetas autorizadas sin sobrescribir y devuelve un recibo reversible.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "origen": {"type": "string", "description": "Ruta del archivo a mover."},
+                    "destino": {"type": "string", "description": "Ruta o carpeta destino autorizada."},
+                },
+                "required": ["origen", "destino"],
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=archivos.mover_archivo,
+            modelo_args=_ArgsMoverArchivo,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="deshacer_movimiento_archivo",
+            descripcion="Revierte un movimiento previo de archivo usando su recibo_id (o el último vigente).",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "recibo_id": {"type": "string", "description": "Identificador opcional del recibo a revertir."},
+                },
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=archivos.deshacer_movimiento_archivo,
+            modelo_args=_ArgsDeshacerMovimientoArchivo,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="leer_contexto_escritorio",
+            descripcion="Consulta la ventana activa de Hyprland y opcionalmente el texto del portapapeles.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "incluir_portapapeles": {"type": "boolean", "description": "Si True, lee texto del portapapeles."},
+                    "max_chars_portapapeles": {"type": "integer", "description": "Límite de caracteres del portapapeles (máx. 2000)."},
+                },
+            },
+            nivel_permiso=NivelPermiso.LECTURA,
+            ejecutor=contexto_escritorio.leer_contexto_escritorio,
+            modelo_args=_ArgsLeerContextoEscritorio,
+            max_evidencia_str=2000,
+        )
+    )
+
+    return catalogo
+
+
+catalogo_tools = _construir_catalogo_tools()
+
+
+# ============================================================
 # ROUTER LOCAL
 # ============================================================
 
@@ -3996,9 +4218,9 @@ PATRON_PREGUNTA_CONCEPTUAL = re.compile(
 PATRON_ORDEN_NEGADA = re.compile(
     r"^[¿¡]?\s*(?:oye\s+)?(?:madel\w*\s*,?\s*)?(?:por\s+favor\s*,?\s*)?"
     r"(?:no\s+|nunca\s+|jam[aá]s\s+)"
-    r"(?:quiero\s+que\s+|deseo\s+que\s+|vayas\s+a\s+|te\s+ocurra\s+|se\s+te\s+ocurra\s+)?"
-    r"(?:abras?|cierres?|apagues?|reinicies?|subas?|bajes?|pongas?|cambies?|muevas?|ejecutes?|toques?|pauses?|silencies?|mutees?|"
-    r"abrir|cerrar|apagar|reiniciar|subir|bajar|poner|cambiar|mover|ejecutar|pausar|silenciar|mutear)\b",
+    r"(?:quiero(?:\s+que)?\s+|deseo(?:\s+que)?\s+|vayas\s+a\s+|te\s+ocurra\s+|se\s+te\s+ocurra\s+)?"
+    r"(?:abras?|cierres?|apagues?|reinicies?|subas?|bajes?|pongas?|cambies?|muevas?|ejecutes?|toques?|pauses?|silencies?|mutees?|deshagas?|"
+    r"abrir|cerrar|apagar|reiniciar|subir|bajar|poner|cambiar|mover|ejecutar|pausar|silenciar|mutear|deshacer)\b",
     re.IGNORECASE,
 )
 
@@ -4750,6 +4972,8 @@ RESPUESTAS_COMPLETAS = (
     "memoria_guardar", "memoria_olvidar", "memoria_consultar", "info_cancion",
     "agregar_recado", "ver_recados", "borrar_recado", "ver_agenda", "crear_evento",
     "mostrar_avatar",
+    "buscar_archivos_recientes", "abrir_archivo", "mover_archivo",
+    "deshacer_movimiento_archivo", "leer_contexto_escritorio",
 )
 
 
@@ -5000,6 +5224,25 @@ PATRONES_TEMAS = {
     for tema, (palabras, _) in TEMAS_TOOLS.items()
 }
 
+TEMAS_TOOLS_CATALOGO = {
+    "archivos": (
+        ("archivo", "archivos", "descarga", "descargas", "pdf", "documento",
+         "documentos", "mover archivo", "deshacer", "deshaz"),
+        ("buscar_archivos_recientes", "abrir_archivo", "mover_archivo",
+         "deshacer_movimiento_archivo"),
+    ),
+    "contexto_escritorio": (
+        ("portapapeles", "clipboard", "copie", "copiado", "ventana activa",
+         "texto seleccionado", "lo que copie"),
+        ("leer_contexto_escritorio",),
+    ),
+}
+
+PATRONES_TEMAS_CATALOGO = {
+    tema: re.compile(r"\b(?:" + "|".join(palabras) + r")\b")
+    for tema, (palabras, _) in TEMAS_TOOLS_CATALOGO.items()
+}
+
 # Frases que llegaron a Groq sin ningún tema: sirven para descubrir
 # formas de pedir las cosas que todavía no se reconocen.
 LOG_SIN_TEMA = os.getenv(
@@ -5060,6 +5303,10 @@ def tools_necesarias(texto: str):
         # Solo se permite buscar_en_web para responder dudas conceptuales y evitar el
         # bug 400 de openai/gpt-oss-120b cuando no tiene herramientas.
         return [t for t in tools if t["function"]["name"] == "buscar_en_web"]
+    if PATRON_PREGUNTA_CONCEPTUAL.search(texto):
+        # Preguntas conceptuales ("¿qué es flutter?", "¿qué es un archivo pdf?"):
+        # no enviar herramientas de acción/archivos y mantener 0 esquemas para Groq.
+        return []
 
     nombres = set()
     temas = temas_del_mensaje(texto)
@@ -5067,10 +5314,22 @@ def tools_necesarias(texto: str):
         nombres.update(TEMAS_TOOLS[tema][1])
 
     t_clean = quitar_tildes(texto.lower().strip()) if "quitar_tildes" in globals() else texto.lower().strip()
+    temas_cat = [
+        tema for tema, patron in PATRONES_TEMAS_CATALOGO.items()
+        if patron.search(t_clean)
+    ]
+    nombres_cat = []
+    vistos_cat = set()
+    for tema in temas_cat:
+        for tool_name in TEMAS_TOOLS_CATALOGO[tema][1]:
+            if tool_name not in vistos_cat:
+                vistos_cat.add(tool_name)
+                nombres_cat.append(tool_name)
+
     m_abrir = bool(PATRON_ABRIR_APP_FALLBACK.search(texto) or PATRON_ABRIR_APP_FALLBACK.search(t_clean))
     m_cerrar = bool(PATRON_CERRAR_APP_FALLBACK.search(texto) or PATRON_CERRAR_APP_FALLBACK.search(t_clean))
 
-    if not temas:
+    if not temas and not temas_cat:
         registrar_frase_sin_tema(texto)
         # Diferenciación inteligente: solo enviar herramientas si existe intención real de acción o búsqueda.
         # Las consultas puramente conversacionales, reflexivas o de conocimiento general se envían
@@ -5083,7 +5342,7 @@ def tools_necesarias(texto: str):
             nombres.update(("abrir_aplicacion", "cerrar_aplicacion"))
         elif PATRON_BUSQUEDA_FALLBACK.search(texto) or PATRON_BUSQUEDA_FALLBACK.search(t_clean):
             nombres.add("buscar_en_web")
-    else:
+    elif temas:
         # Si se seleccionaron herramientas de apps, discriminar apertura vs cierre de forma inequívoca:
         # una orden de apertura nunca incluye cerrar_aplicacion, ni viceversa.
         if "abrir_aplicacion" in nombres or "cerrar_aplicacion" in nombres:
@@ -5092,10 +5351,13 @@ def tools_necesarias(texto: str):
             elif m_cerrar and not m_abrir:
                 nombres.discard("abrir_aplicacion")
 
-    return [
+    esquemas = [
         tool for tool in tools
         if tool["function"]["name"] in nombres
     ]
+    if nombres_cat:
+        esquemas.extend(catalogo_tools.esquemas_openai(nombres_cat))
+    return esquemas
 
 
 PATRON_SEGUIMIENTO_ACCION = re.compile(
@@ -5276,6 +5538,47 @@ def ejecutar_comando_local(nombre: str, args: dict):
 
     if nombre == "mostrar_avatar":
         return mostrar_avatar(**args)
+
+    _modelos_args_catalogo = {
+        "buscar_archivos_recientes": _ArgsBuscarArchivosRecientes,
+        "abrir_archivo": _ArgsAbrirArchivo,
+        "mover_archivo": _ArgsMoverArchivo,
+        "deshacer_movimiento_archivo": _ArgsDeshacerMovimientoArchivo,
+        "leer_contexto_escritorio": _ArgsLeerContextoEscritorio,
+    }
+    if nombre in _modelos_args_catalogo:
+        if not isinstance(args, dict):
+            return Resultado(
+                ok=False,
+                mensaje=f"Error: argumentos inválidos para {nombre}.",
+                evidencia={"tipo_error": "validacion_argumentos", "tool": nombre},
+                estado=EstadoResultado.FAILURE,
+            )
+        try:
+            args_validados = _modelos_args_catalogo[nombre].model_validate(args).model_dump()
+        except ValidationError:
+            return Resultado(
+                ok=False,
+                mensaje=f"Error: argumentos inválidos para {nombre}.",
+                evidencia={"tipo_error": "validacion_argumentos", "tool": nombre},
+                estado=EstadoResultado.FAILURE,
+            )
+        if nombre == "buscar_archivos_recientes":
+            return archivos.buscar_archivos_recientes(**args_validados)
+        if nombre == "abrir_archivo":
+            autorizado = (
+                _confirmacion_f01_activa.get()
+                == ("abrir_archivo", args_canonicos(args_validados))
+            )
+            return archivos.abrir_archivo(
+                **args_validados,
+                _confirmado_f01=autorizado,
+            )
+        if nombre == "mover_archivo":
+            return archivos.mover_archivo(**args_validados)
+        if nombre == "deshacer_movimiento_archivo":
+            return archivos.deshacer_movimiento_archivo(**args_validados)
+        return contexto_escritorio.leer_contexto_escritorio(**args_validados)
 
     return Resultado(
         ok=False,
@@ -5570,6 +5873,24 @@ def procesar_repeticion_accion(origen: str = "pc") -> tuple[bool, str]:
         verbo = "apagar" if args.get("accion") == "apagar" else "reiniciar" if args.get("accion") == "reiniciar" else "cerrar todas las aplicaciones"
         return True, f"¿Confirmas que quieres {verbo} el sistema, Keric? Di 'sí' para seguir."
 
+    if cmd == "cerrar_aplicacion":
+        res_conf = solicitar_confirmacion_conversacional(
+            gestor_estado_conversacional, origen, "cerrar_aplicacion", args
+        )
+        return True, res_conf.mensaje
+
+    if cmd == "abrir_archivo":
+        requiere_conf, motivo_conf = archivos.verificar_confirmacion_apertura(args)
+        if requiere_conf:
+            res_conf = solicitar_confirmacion_conversacional(
+                gestor_estado_conversacional,
+                origen,
+                "abrir_archivo",
+                args,
+                motivo=motivo_conf,
+            )
+            return True, res_conf.mensaje
+
     # Mute toggle: estrictamente bloqueado contra repetición automática
     if cmd in ("volumen", "ajustar_volumen") and args.get("accion") in ("mutear", "mute", "toggle"):
         return True, "El comando de silencio es una alternancia. ¿Quieres silenciar o reactivar el sonido?"
@@ -5671,10 +5992,17 @@ async def _procesar_mensaje(
         if snap_inicial.fase == FaseConversacional.ESPERANDO_CONFIRMACION:
             estado_conf, conf_obj = gestor_estado_conversacional.resolver_confirmacion(origen, mensaje_usuario)
             if estado_conf == "CONFIRMADA" and conf_obj is not None:
-                comandos_conf = [(conf_obj.comando, conf_obj.args_copia())]
+                args_conf = conf_obj.args_copia()
+                comandos_conf = [(conf_obj.comando, args_conf)]
                 registro["ruta"] = "router"
                 registro["acciones"] = [[n, a] for n, a in comandos_conf]
-                resultados = await ejecutar_comandos_locales_async(comandos_conf, origen=origen)
+                token_f01 = _confirmacion_f01_activa.set(
+                    (conf_obj.comando, args_canonicos(args_conf))
+                )
+                try:
+                    resultados = await ejecutar_comandos_locales_async(comandos_conf, origen=origen)
+                finally:
+                    _confirmacion_f01_activa.reset(token_f01)
                 texto_final = resumir_resultados_locales(resultados)
                 audio_path_response = await procesar_salida_de_voz(texto_final, origen)
                 return ChatResponse(response=texto_final, audio_path=audio_path_response)
@@ -6111,22 +6439,25 @@ async def _procesar_mensaje(
                 print(f"[*] Tool call: {fn_name} {fn_args}")
                 registro["acciones"].append([fn_name, fn_args])
 
-                if fn_name == "control_energia":
-                    accion = fn_args.get("accion")
-                    if accion in ("apagar", "reiniciar"):
-                        memoria_contexto.fijar_confirmacion({"accion": accion}, origen=origen, comando="energia")
-                        fn_name = "confirmar_accion"
-                        resultado = ejecutar_comando_local(
-                            "confirmar_accion", {"accion": accion}
-                        )
-                    else:
-                        resultado = "No pude entender la acción de energía."
-                elif fn_name in TOOLS_FUNCIONES:
-                    if (es_pregunta_explicativa_o_hipotetica(mensaje_usuario) or es_orden_negada(mensaje_usuario)) and fn_name != "buscar_en_web":
+                if not isinstance(fn_args, dict):
+                    resultado = Resultado(
+                        ok=False,
+                        mensaje=f"Error: argumentos inválidos para {fn_name}.",
+                        evidencia={"tipo_error": "validacion_argumentos", "tool": fn_name},
+                        estado=EstadoResultado.FAILURE,
+                    )
+                elif fn_name == "control_energia" and fn_args.get("accion") not in ("apagar", "reiniciar"):
+                    resultado = "No pude entender la acción de energía."
+                elif catalogo_tools.obtener(fn_name) is not None:
+                    es_explicativa = (
+                        es_pregunta_explicativa_o_hipotetica(mensaje_usuario)
+                        or bool(PATRON_PREGUNTA_CONCEPTUAL.search(mensaje_usuario))
+                    )
+                    if (es_explicativa or es_orden_negada(mensaje_usuario)) and fn_name != "buscar_en_web":
                         print(f"[!] Tool call '{fn_name}' bloqueada: la consulta es explicativa/hipotética u orden negada.")
                         msg_bloqueo = (
                             "No se ejecutó ninguna acción porque tu consulta es una pregunta conceptual o explicativa."
-                            if es_pregunta_explicativa_o_hipotetica(mensaje_usuario)
+                            if es_explicativa
                             else "No se ejecutó ninguna acción porque tu consulta es una orden negada."
                         )
                         resultado = Resultado(
@@ -6136,19 +6467,20 @@ async def _procesar_mensaje(
                             estado=EstadoResultado.FAILURE,
                         )
                     else:
-                        extra = {"mensaje": mensaje_usuario} if fn_name in TOOLS_CON_MENSAJE else {}
-                        try:
-                            funcion = TOOLS_FUNCIONES[fn_name]
-                            if fn_name in ("memoria_guardar", "memoria_olvidar", "memoria_consultar"):
-                                resultado = await ejecutar_trabajo_runtime(
-                                    "SQLite", fn_name, ejecutar_en_hilo, funcion, **fn_args, **extra
-                                )
-                            else:
-                                resultado = funcion(**fn_args, **extra)
-                            if inspect.isawaitable(resultado):
-                                resultado = await resultado
-                        except TypeError as e:
-                            resultado = f"Error: argumentos inválidos para {fn_name}: {e}"
+                        resultado = await catalogo_tools.ejecutar_tool(
+                            fn_name,
+                            fn_args,
+                            origen=origen,
+                            confirmacion_otorgada=False,
+                            gestor_estado=gestor_estado_conversacional,
+                            resource_manager=obtener_resource_manager(),
+                            mensaje_usuario=mensaje_usuario,
+                        )
+                        if getattr(resultado, "estado", None) == EstadoResultado.NEEDS_CONFIRMATION:
+                            fn_name = "confirmar_accion"
+                            resultados_tool.append((fn_name, fn_args, resultado))
+                            gestor_estado_conversacional.registrar_resultado_herramienta(origen, fn_name, resultado)
+                            break
                 else:
                     resultado = "Error: Herramienta no encontrada."
 

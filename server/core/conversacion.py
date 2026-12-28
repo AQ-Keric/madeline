@@ -2,7 +2,7 @@
 
 Centraliza en un único gestor multiorigen (`GestorEstadoConversacional`):
 - Historial de turnos por origen (`pc`, `telefono`) con políticas de vigencia.
-- Acción local reciente con clasificación semántica exhaustiva (43 comandos).
+- Acción local reciente con clasificación semántica exhaustiva (48 comandos).
 - Confirmación pendiente atómica con resolución prioritaria de cancelación.
 - Último resultado y entidades activas acotadas (LRU).
 - Instantáneas (`InstantaneaEstadoConversacional`) profundamente inmutables.
@@ -69,11 +69,13 @@ COMANDOS_CONTROL_CONFIRMACION: frozenset[str] = frozenset({
 
 COMANDOS_INFORMATIVOS: frozenset[str] = frozenset({
     "analizar_pantalla",
+    "buscar_archivos_recientes",
     "buscar_en_web",
     "charla",
     "clima",
     "estado_sistema",
     "info_cancion",
+    "leer_contexto_escritorio",
     "memoria_consultar",
     "reporte_clima",
     "respuesta_busqueda",
@@ -84,6 +86,7 @@ COMANDOS_INFORMATIVOS: frozenset[str] = frozenset({
 
 COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
     "abrir_aplicacion",
+    "abrir_archivo",
     "abrir_pestanas_busqueda",
     "abrir_radio_musica",
     "actualizar_sistema",
@@ -101,10 +104,12 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
     "controlar_bluetooth",
     "crear_evento",
     "desconectar_bluetooth",
+    "deshacer_movimiento_archivo",
     "energia",
     "memoria_guardar",
     "memoria_olvidar",
     "mostrar_avatar",
+    "mover_archivo",
     "mover_ventana",
     "multimedia",
     "radio_musica",
@@ -117,7 +122,7 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_INFORMATIVOS)
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_OPERATIVOS)
 assert COMANDOS_INFORMATIVOS.isdisjoint(COMANDOS_OPERATIVOS)
-assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 43
+assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 48
 
 PATRON_CONFIRMAR = re.compile(
     r"\b(s[ií]|confirmo|dale|procede|afirmativo|adelante|hazlo|hágalo|hagalo)\b",
@@ -145,7 +150,7 @@ def calcular_edad(timestamp: float, ahora: Optional[float] = None) -> float:
 
 
 def clasificar_naturaleza_comando(comando: str) -> NaturalezaComando:
-    """Clasifica un comando según el catálogo canónico de 43 comandos."""
+    """Clasifica un comando según el catálogo canónico de 48 comandos."""
     if comando in COMANDOS_CONTROL_CONFIRMACION:
         return NaturalezaComando.CONTROL_CONFIRMACION
     if comando in COMANDOS_INFORMATIVOS:

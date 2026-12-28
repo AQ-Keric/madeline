@@ -1,11 +1,7 @@
 """Endpoints para el panel de Stream Deck en la app móvil."""
 
-import json
 import os
-import secrets
-import threading
 import time
-from typing import Any
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from core.models import AccionDeck
@@ -17,48 +13,34 @@ import teclado_control
 from services import hyprland, screen, system
 import madeline_server as server
 
+try:
+    from tools.permisos_f01 import (
+        TTL_CONFIRMACION_F01_S,
+        args_canonicos as _args_canonicos,
+        gestor_f01_http,
+        mensaje_confirmacion_http as _mensaje_confirmacion,
+    )
+except ModuleNotFoundError as error:
+    if error.name != "tools":
+        raise
+    from server.tools.permisos_f01 import (
+        TTL_CONFIRMACION_F01_S,
+        args_canonicos as _args_canonicos,
+        gestor_f01_http,
+        mensaje_confirmacion_http as _mensaje_confirmacion,
+    )
+
 DECK_ACCIONES_DESTRUCTIVAS: frozenset[str] = frozenset({
     "control_energia",
     "cerrar_todo",
     "cerrar_aplicacion",
 })
-TTL_CONFIRMACION_DECK_S: float = 30.0
-MAX_CONFIRMACIONES_DECK_ACTIVAS: int = 64
-_LOCK_CONFIRMACIONES_DECK = threading.Lock()
-_CONFIRMACIONES_DECK: dict[str, dict[str, Any]] = {}
+TTL_CONFIRMACION_DECK_S: float = TTL_CONFIRMACION_F01_S
 
 
 def limpiar_confirmaciones_deck() -> None:
     """Elimina todas las confirmaciones pendientes del deck."""
-    with _LOCK_CONFIRMACIONES_DECK:
-        _CONFIRMACIONES_DECK.clear()
-
-
-def _purgar_confirmaciones_expiradas(ahora: float) -> None:
-    """Purga confirmaciones expiradas. Debe invocarse con _LOCK_CONFIRMACIONES_DECK adquirido."""
-    expiradas = [
-        nonce
-        for nonce, entrada in _CONFIRMACIONES_DECK.items()
-        if ahora > entrada["expira_en"]
-    ]
-    for nonce in expiradas:
-        _CONFIRMACIONES_DECK.pop(nonce, None)
-
-
-def _args_canonicos(args: dict[str, Any]) -> str:
-    return json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def _mensaje_confirmacion(tool: str, args: dict[str, Any]) -> str:
-    if tool == "control_energia":
-        if args.get("accion") == "apagar":
-            return "¿Apago el PC?"
-        return "¿Reinicio el PC?"
-    if tool == "cerrar_todo":
-        return "¿Cierro el navegador y los juegos?"
-    if tool == "cerrar_aplicacion":
-        return f"¿Cierro {args['app_name']}?"
-    return "¿Confirmas esta acción?"
+    gestor_f01_http.limpiar()
 
 
 @router.get("/apps")
@@ -110,44 +92,21 @@ def deck_accion_endpoint(accion: AccionDeck):
             raise HTTPException(status_code=400, detail="Argumentos inválidos para ese botón.")
 
     if accion.tool in DECK_ACCIONES_DESTRUCTIVAS:
-        args_canon = _args_canonicos(accion.args)
         if accion.confirmacion_id is None:
-            with _LOCK_CONFIRMACIONES_DECK:
-                ahora = time.monotonic()
-                _purgar_confirmaciones_expiradas(ahora)
-                if len(_CONFIRMACIONES_DECK) >= MAX_CONFIRMACIONES_DECK_ACTIVAS:
-                    mas_antiguo = min(
-                        _CONFIRMACIONES_DECK,
-                        key=lambda nonce: _CONFIRMACIONES_DECK[nonce]["expira_en"],
-                    )
-                    _CONFIRMACIONES_DECK.pop(mas_antiguo, None)
-                nonce = secrets.token_urlsafe(24)
-                _CONFIRMACIONES_DECK[nonce] = {
-                    "tool": accion.tool,
-                    "args_canon": args_canon,
-                    "expira_en": ahora + TTL_CONFIRMACION_DECK_S,
-                }
             return JSONResponse(
                 status_code=409,
-                content={
-                    "detail": "Esta acción destructiva requiere confirmación en el servidor.",
-                    "requiere_confirmacion": True,
-                    "confirmacion_id": nonce,
-                    "expira_en_s": int(TTL_CONFIRMACION_DECK_S),
-                    "mensaje_confirmacion": _mensaje_confirmacion(accion.tool, accion.args),
-                },
+                content=gestor_f01_http.emitir_challenge(
+                    accion.tool,
+                    accion.args,
+                    ahora=time.monotonic(),
+                ),
             )
 
-        with _LOCK_CONFIRMACIONES_DECK:
-            ahora = time.monotonic()
-            _purgar_confirmaciones_expiradas(ahora)
-            entrada = _CONFIRMACIONES_DECK.pop(accion.confirmacion_id, None)
-        if (
-            not accion.confirmacion_id
-            or entrada is None
-            or ahora > entrada["expira_en"]
-            or entrada["tool"] != accion.tool
-            or entrada["args_canon"] != args_canon
+        if not gestor_f01_http.consumir_challenge(
+            accion.confirmacion_id,
+            accion.tool,
+            accion.args,
+            ahora=time.monotonic(),
         ):
             raise HTTPException(
                 status_code=409,
