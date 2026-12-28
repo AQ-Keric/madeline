@@ -3,7 +3,7 @@
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, model_serializer, model_validator
 
 
 @dataclass
@@ -34,6 +34,7 @@ class ChatResponse(BaseModel):
     # Lo que entendió Whisper (solo en /comando_audio): la app lo
     # muestra en la burbuja del usuario.
     transcripcion: Optional[str] = None
+    detalle: Optional[dict[str, Any]] = None
 
     @model_validator(mode="after")
     def sincronizar_audio_campos(self) -> "ChatResponse":
@@ -44,6 +45,14 @@ class ChatResponse(BaseModel):
         elif self.audio_url and not self.audio_path:
             self.audio_path = self.audio_url
         return self
+
+    @model_serializer(mode="wrap")
+    def serializar_respuesta(self, handler: Any) -> dict[str, Any]:
+        """Conserva siempre las 5 claves legacy y omite 'detalle' cuando es None."""
+        data = handler(self)
+        if self.detalle is None and isinstance(data, dict):
+            data.pop("detalle", None)
+        return data
 
 
 class ComandoTexto(BaseModel):

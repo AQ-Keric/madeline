@@ -18,6 +18,7 @@ os.environ["MADELINE_LOG_SIN_TEMA"] = os.path.join(_TMP, "frases_sin_tema.log")
 os.environ["MADELINE_LOG_CONVERSACIONES"] = os.path.join(_TMP, "conversaciones.jsonl")
 os.environ["MADELINE_RECADOS"] = os.path.join(_TMP, "recados.json")
 os.environ["MADELINE_GOOGLE_DIR"] = os.path.join(_TMP, "google")
+os.environ["MADELINE_LLM_METRICS_PATH"] = os.path.join(_TMP, "llm_metrics.jsonl")
 
 import memoria  # noqa: E402
 

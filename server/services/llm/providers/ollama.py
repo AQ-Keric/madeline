@@ -36,6 +36,7 @@ from ..base import (
     LLMToolChoice,
     LLMToolChoiceMode,
     LLMToolDefinition,
+    LLMUsage,
 )
 from ..coordinator import EstadoEndpoint, OllamaCoordinator
 from ..exceptions import (
@@ -216,13 +217,28 @@ class OllamaProvider(LLMProvider):
             )
         return self._owned_client
 
-    def _convertir_mensajes(self, mensajes: list[LLMMessage]) -> list[dict[str, Any]]:
+    def _convertir_mensajes(
+        self,
+        mensajes: list[LLMMessage],
+        contexto_dinamico: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
         """Convierte mensajes del dominio neutral al esquema /api/chat de Ollama."""
         ollama_messages: list[dict[str, Any]] = []
+        bloques_dinamicos: list[str] = []
+
+        if contexto_dinamico is not None and contexto_dinamico.strip():
+            bloques_dinamicos.append(contexto_dinamico.strip())
+
         for msg in mensajes:
             rol = msg.rol.value if isinstance(msg.rol, LLMRole) else str(msg.rol)
-            if rol in (LLMRole.SYSTEM.value, LLMRole.USER.value):
-                ollama_messages.append({"role": rol, "content": msg.contenido or ""})
+            if rol == LLMRole.SYSTEM.value:
+                if msg.es_contexto_dinamico:
+                    if msg.contenido and msg.contenido.strip():
+                        bloques_dinamicos.append(msg.contenido.strip())
+                else:
+                    ollama_messages.append({"role": "system", "content": msg.contenido or ""})
+            elif rol == LLMRole.USER.value:
+                ollama_messages.append({"role": "user", "content": msg.contenido or ""})
             elif rol == LLMRole.ASSISTANT.value:
                 entry: dict[str, Any] = {
                     "role": "assistant",
@@ -249,6 +265,16 @@ class OllamaProvider(LLMProvider):
                 if msg.nombre:
                     entry["tool_name"] = msg.nombre
                 ollama_messages.append(entry)
+
+        if bloques_dinamicos:
+            texto_din = "\n".join(bloques_dinamicos)
+            primer_sys = next((m for m in ollama_messages if m.get("role") == "system"), None)
+            if primer_sys is not None:
+                base_sys = primer_sys.get("content") or ""
+                primer_sys["content"] = f"{base_sys}\n{texto_din}" if base_sys else texto_din
+            else:
+                ollama_messages.insert(0, {"role": "system", "content": texto_din})
+
         return ollama_messages
 
     def _convertir_tools(self, tools: list[LLMToolDefinition]) -> list[dict[str, Any]]:
@@ -291,7 +317,10 @@ class OllamaProvider(LLMProvider):
 
         payload: dict[str, Any] = {
             "model": target_model,
-            "messages": self._convertir_mensajes(solicitud.mensajes),
+            "messages": self._convertir_mensajes(
+                solicitud.mensajes,
+                contexto_dinamico=solicitud.contexto_dinamico,
+            ),
             "stream": True,
             "keep_alive": self._keep_alive,
             "options": options,
@@ -462,6 +491,7 @@ class OllamaProvider(LLMProvider):
         raw_tool_calls: list[Any],
         finish_reason_raw: Any,
         modelo: str,
+        usage: Optional[LLMUsage] = None,
     ) -> LLMResponse:
         if hubo_content_invalido is not None:
             raise LLMMalformedResponseError(
@@ -499,6 +529,7 @@ class OllamaProvider(LLMProvider):
             finish_reason=finish_reason,
             modelo=modelo,
             proveedor="ollama",
+            usage=usage,
         )
 
     def _evaluar_admision_recursos(self) -> None:
@@ -736,6 +767,7 @@ class OllamaProvider(LLMProvider):
             hubo_content_invalido: Any = None
             raw_tool_calls: list[Any] = []
             finish_reason_raw: Any = None
+            usage_llm: Optional[LLMUsage] = None
             modelo_resp = target_model
             ultimo_check_continuidad = time.monotonic()
 
@@ -826,6 +858,15 @@ class OllamaProvider(LLMProvider):
                                 self._coordinator.confirmar_fin(ticket)
                                 done_recibido = True
                                 finish_reason_raw = chunk.get("done_reason")
+                                p_raw = chunk.get("prompt_eval_count")
+                                o_raw = chunk.get("eval_count")
+                                p_tok = p_raw if type(p_raw) is int and p_raw >= 0 else None
+                                o_tok = o_raw if type(o_raw) is int and o_raw >= 0 else None
+                                if p_tok is not None or o_tok is not None:
+                                    usage_llm = LLMUsage(
+                                        prompt_tokens=p_tok,
+                                        output_tokens=o_tok,
+                                    )
                                 break
                     finally:
                         await response.aclose()
@@ -843,6 +884,7 @@ class OllamaProvider(LLMProvider):
                     raw_tool_calls=raw_tool_calls,
                     finish_reason_raw=finish_reason_raw,
                     modelo=modelo_resp,
+                    usage=usage_llm,
                 )
             except LLMError:
                 raise

@@ -93,10 +93,23 @@ def podar_evidencia(
     return podar_evidencia(str(valor), max_str=max_str, max_items=max_items, max_depth=1)
 
 
-def _es_perfil_juego_activo(resource_manager: Any) -> bool:
-    """Evalúa de forma defensiva si ResourceManager indica perfil JUEGO o juego activo."""
+def _evaluar_bloqueo_juego(resource_manager: Any) -> tuple[bool, str]:
+    """Evalúa si ResourceManager bloquea por perfil JUEGO o juego activo devolviendo el motivo."""
     if resource_manager is None:
-        return False
+        return False, "OK"
+
+    esta_juego_fn = getattr(resource_manager, "esta_en_modo_juego", None)
+    if callable(esta_juego_fn):
+        try:
+            res = esta_juego_fn()
+            if isinstance(res, tuple):
+                en_juego = bool(res[0])
+                motivo = str(res[1]) if len(res) > 1 and res[1] else ("PERFIL_JUEGO" if en_juego else "OK")
+                return en_juego, motivo
+            en_juego = bool(res)
+            return en_juego, ("PERFIL_JUEGO" if en_juego else "OK")
+        except Exception:
+            pass
 
     tiene_perfil = False
     perfil: Any = None
@@ -112,17 +125,19 @@ def _es_perfil_juego_activo(resource_manager: Any) -> bool:
 
     if tiene_perfil and perfil is not None:
         es_juego_fn = getattr(resource_manager, "es_perfil_juego", None)
+        evaluado = False
         if callable(es_juego_fn) and isinstance(perfil, str):
             try:
                 if bool(es_juego_fn(perfil)):
-                    return True
+                    return True, "PERFIL_JUEGO"
+                evaluado = True
             except Exception:
-                pass
-        else:
+                evaluado = False
+        if not evaluado:
             raw = getattr(perfil, "value", getattr(perfil, "name", perfil))
             norm = str(raw).strip().lower()
             if norm in _PERFILES_JUEGO_NORM or "juego" in norm or "gaming" in norm:
-                return True
+                return True, "PERFIL_JUEGO"
 
         detectar_fn = getattr(resource_manager, "detectar_juego_activo", None)
         if callable(detectar_fn):
@@ -130,10 +145,10 @@ def _es_perfil_juego_activo(resource_manager: Any) -> bool:
                 resultado_det = detectar_fn()
                 juego_det = resultado_det[0] if isinstance(resultado_det, tuple) else resultado_det
                 if juego_det:
-                    return True
+                    return True, "JUEGO_EN_EJECUCION"
             except Exception:
                 pass
-        return False
+        return False, "OK"
 
     evaluar_fn = getattr(resource_manager, "evaluar_admision", None)
     if callable(evaluar_fn):
@@ -141,12 +156,19 @@ def _es_perfil_juego_activo(resource_manager: Any) -> bool:
             decision = evaluar_fn()
             motivo = getattr(decision, "motivo", None)
             motivo_raw = getattr(motivo, "value", motivo)
-            if str(motivo_raw).strip().upper() in ("PERFIL_JUEGO", "JUEGO_EN_EJECUCION"):
-                return True
+            motivo_up = str(motivo_raw).strip().upper()
+            if motivo_up in ("PERFIL_JUEGO", "JUEGO_EN_EJECUCION"):
+                return True, motivo_up
         except Exception:
-            return False
+            return False, "OK"
 
-    return False
+    return False, "OK"
+
+
+def _es_perfil_juego_activo(resource_manager: Any) -> bool:
+    """Evalúa de forma defensiva si ResourceManager indica perfil JUEGO o juego activo."""
+    en_juego, _ = _evaluar_bloqueo_juego(resource_manager)
+    return en_juego
 
 
 @dataclass(frozen=True)
@@ -288,13 +310,15 @@ class CatalogoTools:
         else:
             args_validados = dict(argumentos)
 
-        if verificar_juego and spec.bloqueada_en_juego and _es_perfil_juego_activo(resource_manager):
-            return Resultado(
-                ok=False,
-                mensaje="Operación pospuesta: perfil de juego activo ('JUEGO').",
-                evidencia={"bloqueada_por": "PERFIL_JUEGO", "tool": nombre},
-                estado=EstadoResultado.FAILURE,
-            )
+        if verificar_juego and spec.bloqueada_en_juego:
+            bloqueada_juego, motivo_bloqueo = _evaluar_bloqueo_juego(resource_manager)
+            if bloqueada_juego:
+                return Resultado(
+                    ok=False,
+                    mensaje=f"Operación pospuesta: modo juego activo ({motivo_bloqueo}).",
+                    evidencia={"bloqueada_por": motivo_bloqueo, "tool": nombre},
+                    estado=EstadoResultado.FAILURE,
+                )
 
         requiere_conf = spec.nivel_permiso == NivelPermiso.SENSIBLE_F01
         motivo_conf = ""

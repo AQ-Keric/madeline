@@ -25,7 +25,7 @@ from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import edge_tts
 import requests
 from bs4 import BeautifulSoup
@@ -77,6 +77,13 @@ from services.llm import (
     LLMToolChoice,
     LLMToolDefinition,
     OllamaProvider,
+    clasificar_error_metrica,
+    registrar_metrica_llm,
+)
+from core.agente import (
+    ConfigAgente,
+    PlanificadorAgente,
+    requiere_modo_agente,
 )
 from services.llm.factory import crear_proveedor_llm, resolver_nombre_proveedor
 from services.llm.providers.groq import DEFAULT_TIMEOUT as TIMEOUT_GROQ
@@ -1799,13 +1806,41 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
 
         prov = await obtener_vision_provider_async()
         recurso_vision = "Gemini" if prov.nombre == "gemini" else "Groq"
-        texto_respuesta = await ejecutar_trabajo_runtime(
-            recurso_vision, "visión", prov.analizar_vision,
-            imagen_bytes=imagen_bytes,
-            extension=extension,
-            pregunta=pregunta,
-            model=getattr(prov, "default_vision_model", MODEL_VISION),
-        )
+        modelo_vision = getattr(prov, "default_vision_model", MODEL_VISION)
+        t0_vision = time.perf_counter()
+        try:
+            texto_respuesta = await ejecutar_trabajo_runtime(
+                recurso_vision, "visión", prov.analizar_vision,
+                imagen_bytes=imagen_bytes,
+                extension=extension,
+                pregunta=pregunta,
+                model=modelo_vision,
+            )
+            registrar_metrica_llm(
+                proveedor=prov.nombre,
+                perfil="vision",
+                modelo=str(modelo_vision or ""),
+                latencia_ms=(time.perf_counter() - t0_vision) * 1000.0,
+                usage=None,
+                finish_reason="stop" if texto_respuesta else "empty",
+                num_tool_calls=0,
+                pasos_agente=1,
+                ok=bool(texto_respuesta),
+            )
+        except Exception as exc_vis:
+            registrar_metrica_llm(
+                proveedor=prov.nombre,
+                perfil="vision",
+                modelo=str(modelo_vision or ""),
+                latencia_ms=(time.perf_counter() - t0_vision) * 1000.0,
+                usage=None,
+                finish_reason=None,
+                num_tool_calls=0,
+                pasos_agente=1,
+                ok=False,
+                error_code=clasificar_error_metrica(exc_vis),
+            )
+            raise
 
         if not texto_respuesta:
             if os.path.exists(ruta):
@@ -3620,6 +3655,14 @@ _TOOLS_LEGACY_F01: frozenset[str] = frozenset({
     "cerrar_aplicacion",
 })
 
+_TOOLS_LEGACY_BLOQUEADAS_EN_JUEGO: frozenset[str] = frozenset({
+    "actualizar_sistema",
+    "analizar_pantalla",
+    "abrir_pestanas_busqueda",
+})
+
+CALLBACK_INICIO_PLAN_AGENTE: Optional[Callable[..., Any]] = None
+
 
 def _construir_catalogo_tools() -> CatalogoTools:
     catalogo = CatalogoTools()
@@ -3655,6 +3698,7 @@ def _construir_catalogo_tools() -> CatalogoTools:
                 parametros_schema=parametros,
                 nivel_permiso=nivel,
                 ejecutor=ejecutor,
+                bloqueada_en_juego=(nombre in _TOOLS_LEGACY_BLOQUEADAS_EN_JUEGO),
                 pasa_mensaje_usuario=(nombre in TOOLS_CON_MENSAJE),
                 comando_confirmado="energia" if nombre == "control_energia" else None,
             )
@@ -5453,6 +5497,45 @@ def contexto_para_pregunta(texto: str, origen: str = "pc") -> str:
     return ""
 
 
+_PATRON_REF_SESION = re.compile(
+    r"\b(?:ese|esa|eso|esos|esas|archivo|archivos|pdf|descarga|descargas|"
+    r"mueve|mover|abre|abrir|deshaz|deshacer|recibo|documento|carpeta|anterior)\b"
+    r"|\b(?:ultimo|ultima)\s+(?:archivo|pdf|descarga|movimiento|recibo|documento|carpeta)\b"
+)
+
+
+def _limpiar_campo_sesion(valor: Any) -> str:
+    return "".join(c for c in str(valor) if ord(c) >= 32 and ord(c) != 127).strip()
+
+
+def contexto_sesion_ligero(origen: str, mensaje_usuario: str) -> str:
+    """Devuelve un resumen compacto (<= 500 chars) de objetos recientes de sesión."""
+    snap = gestor_estado_conversacional.obtener_instantanea(origen)
+    if not snap.objetos_sesion:
+        return ""
+    if PATRON_PREGUNTA_CONCEPTUAL.search(mensaje_usuario):
+        return ""
+    t_norm = quitar_tildes((mensaje_usuario or "").lower())
+    if not _PATRON_REF_SESION.search(t_norm):
+        return ""
+
+    lineas = ["Objetos recientes de esta sesión:"]
+    for obj in snap.objetos_sesion[:5]:
+        partes = [f"{_limpiar_campo_sesion(obj.tipo)}: {_limpiar_campo_sesion(obj.etiqueta)}"]
+        if obj.ruta:
+            partes.append(f"ruta={_limpiar_campo_sesion(obj.ruta)}")
+        if obj.recibo_id:
+            partes.append(f"recibo_id={_limpiar_campo_sesion(obj.recibo_id)}")
+        if obj.categoria:
+            partes.append(f"categoria={_limpiar_campo_sesion(obj.categoria)}")
+        lineas.append("- " + ", ".join(partes))
+
+    texto = "\n".join(lineas)
+    if len(texto) > 500:
+        return texto[:497] + "..."
+    return texto
+
+
 def ejecutar_comando_local(nombre: str, args: dict):
     """Ejecuta un comando resuelto sin llamar a Groq."""
     if nombre == "confirmar_accion":
@@ -5658,14 +5741,19 @@ MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
          "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
 
 
-def system_prompt_con_fecha(prompt: str) -> str:
-    # En español a mano: strftime("%A %B") sale en inglés sin locale.
+def contexto_fecha_hora_actual() -> str:
+    """Devuelve la fecha y hora actuales en español para contexto dinámico por turno."""
     ahora = datetime.now()
     fecha = (
         f"{DIAS_SEMANA[ahora.weekday()]} {ahora.day} de "
         f"{MESES[ahora.month - 1]} de {ahora.year}, {ahora:%H:%M}"
     )
-    return f"{prompt}\nFecha y hora: {fecha}"
+    return f"Fecha y hora: {fecha}"
+
+
+def system_prompt_con_fecha(prompt: str) -> str:
+    # Helper legacy conservado por compatibilidad.
+    return f"{prompt}\n{contexto_fecha_hora_actual()}"
 
 
 class SinCuotaGroq(Exception):
@@ -5721,9 +5809,44 @@ async def llamar_groq(parametros: dict):
             raise HTTPException(status_code=500, detail=f"Error al contactar con la IA: {e2}")
 
 
-async def _generar_con_proveedor(proveedor, solicitud):
+async def _generar_con_proveedor(
+    proveedor,
+    solicitud,
+    *,
+    perfil: str = "fast",
+    pasos_agente: int = 1,
+):
     recurso = "ollama" if proveedor.nombre == "ollama" else ("Gemini" if proveedor.nombre == "gemini" else "Groq")
-    return await ejecutar_trabajo_runtime(recurso, "conversación LLM", proveedor.generar_respuesta, solicitud)
+    modelo_req = solicitud.model or getattr(proveedor, "default_model", "")
+    t0 = time.perf_counter()
+    try:
+        resp = await ejecutar_trabajo_runtime(recurso, "conversación LLM", proveedor.generar_respuesta, solicitud)
+    except BaseException as exc:
+        registrar_metrica_llm(
+            proveedor=proveedor.nombre,
+            perfil=perfil,
+            modelo=str(modelo_req or ""),
+            latencia_ms=(time.perf_counter() - t0) * 1000.0,
+            usage=None,
+            finish_reason=None,
+            num_tool_calls=0,
+            pasos_agente=pasos_agente,
+            ok=False,
+            error_code=clasificar_error_metrica(exc),
+        )
+        raise
+    registrar_metrica_llm(
+        proveedor=proveedor.nombre,
+        perfil=perfil,
+        modelo=str(getattr(resp, "modelo", "") or modelo_req or ""),
+        latencia_ms=(time.perf_counter() - t0) * 1000.0,
+        usage=getattr(resp, "usage", None),
+        finish_reason=getattr(resp, "finish_reason", None),
+        num_tool_calls=len(getattr(resp, "tool_calls", None) or ()),
+        pasos_agente=pasos_agente,
+        ok=True,
+    )
+    return resp
 
 
 async def resumir_busqueda(pregunta: str, resultados_web: str) -> str:
@@ -5731,12 +5854,13 @@ async def resumir_busqueda(pregunta: str, resultados_web: str) -> str:
     tools, prompt corto y snippets recortados (~500 tokens en total)."""
     solicitud = LLMRequest(
         mensajes=[
-            LLMMessage.system(system_prompt_con_fecha(SYSTEM_PROMPT_BUSQUEDA)),
+            LLMMessage.system(SYSTEM_PROMPT_BUSQUEDA),
             LLMMessage.user(f"Pregunta: {pregunta}\n\n{resultados_web[:1500]}"),
         ],
         temperature=0.2,
         max_tokens=250,
         reasoning_effort="low",
+        contexto_dinamico=contexto_fecha_hora_actual(),
     )
 
     try:
@@ -6192,6 +6316,7 @@ async def _procesar_mensaje(
                 and not snap_act.turnos_tibios
                 and snap_act.accion_reciente is None
                 and not snap_act.entidades_activas
+                and not snap_act.objetos_sesion
             ):
                 texto_resp = "No he hecho ninguna acción reciente, Keric. ¿A qué te refieres?"
                 audio_path_response = await procesar_salida_de_voz(texto_resp, origen)
@@ -6345,13 +6470,14 @@ async def _procesar_mensaje(
             )
 
         # 3. SOLO SI NO ES UN COMANDO LOCAL: usamos LLM con contexto mínimo.
+        ctx_fecha = contexto_fecha_hora_actual()
         mensajes_llm: list[LLMMessage] = [
-            LLMMessage.system(system_prompt_con_fecha(SYSTEM_PROMPT))
+            LLMMessage.system(SYSTEM_PROMPT)
         ]
 
         contexto = contexto_para_pregunta(mensaje_usuario, origen=origen)
         if contexto:
-            mensajes_llm.append(LLMMessage.system(contexto))
+            mensajes_llm.append(LLMMessage.system(contexto, es_contexto_dinamico=True))
 
         # Recuerdos a largo plazo: solo los 2-3 relevantes, o nada.
         recuerdos = await ejecutar_trabajo_runtime(
@@ -6360,7 +6486,11 @@ async def _procesar_mensaje(
         )
         if recuerdos:
             print(f"[*] Memoria: {recuerdos}")
-            mensajes_llm.append(LLMMessage.system(recuerdos))
+            mensajes_llm.append(LLMMessage.system(recuerdos, es_contexto_dinamico=True))
+
+        ctx_sesion = contexto_sesion_ligero(origen, mensaje_usuario)
+        if ctx_sesion:
+            mensajes_llm.append(LLMMessage.system(ctx_sesion, es_contexto_dinamico=True))
 
         # Incorporar turnos conversacionales activos según ventana HOT o WARM
         for t in snap_act.turnos_calientes:
@@ -6383,15 +6513,184 @@ async def _procesar_mensaje(
         tool_choice_obj: Optional[LLMToolChoice] = None
 
         if tools_mensaje:
-            tools_definiciones = [
-                LLMToolDefinition(
-                    nombre=t["function"]["name"],
-                    descripcion=t["function"].get("description", ""),
-                    parametros=t["function"].get("parameters", {}),
-                )
-                for t in tools_mensaje
-            ]
+            tools_definiciones = sorted(
+                (
+                    LLMToolDefinition(
+                        nombre=t["function"]["name"],
+                        descripcion=t["function"].get("description", ""),
+                        parametros=t["function"].get("parameters", {}),
+                    )
+                    for t in tools_mensaje
+                ),
+                key=lambda t: t.nombre,
+            )
             tool_choice_obj = LLMToolChoice.auto()
+
+        async def _ejecutar_una_tool_llm(
+            fn_name_in: str,
+            fn_args_in: Any,
+            *,
+            origen: str,
+            mensaje_usuario: str,
+            verificar_juego: bool = False,
+        ) -> tuple[str, Resultado, Optional[str]]:
+            fn_name_eff = fn_name_in
+            img_path_local: Optional[str] = None
+            registro["acciones"].append([fn_name_in, fn_args_in])
+
+            if not isinstance(fn_args_in, dict):
+                resultado_loc: Any = Resultado(
+                    ok=False,
+                    mensaje=f"Error: argumentos inválidos para {fn_name_eff}.",
+                    evidencia={"tipo_error": "validacion_argumentos", "tool": fn_name_eff},
+                    estado=EstadoResultado.FAILURE,
+                )
+            elif fn_name_eff == "control_energia" and fn_args_in.get("accion") not in ("apagar", "reiniciar"):
+                resultado_loc = "No pude entender la acción de energía."
+            elif catalogo_tools.obtener(fn_name_eff) is not None:
+                es_explicativa = (
+                    es_pregunta_explicativa_o_hipotetica(mensaje_usuario)
+                    or bool(PATRON_PREGUNTA_CONCEPTUAL.search(mensaje_usuario))
+                )
+                if (es_explicativa or es_orden_negada(mensaje_usuario)) and fn_name_eff != "buscar_en_web":
+                    print(f"[!] Tool call '{fn_name_eff}' bloqueada: la consulta es explicativa/hipotética u orden negada.")
+                    msg_bloqueo = (
+                        "No se ejecutó ninguna acción porque tu consulta es una pregunta conceptual o explicativa."
+                        if es_explicativa
+                        else "No se ejecutó ninguna acción porque tu consulta es una orden negada."
+                    )
+                    resultado_loc = Resultado(
+                        ok=False,
+                        mensaje=msg_bloqueo,
+                        evidencia={"bloqueada": True, "fn_name": fn_name_eff},
+                        estado=EstadoResultado.FAILURE,
+                    )
+                else:
+                    resultado_loc = await catalogo_tools.ejecutar_tool(
+                        fn_name_eff,
+                        fn_args_in,
+                        origen=origen,
+                        confirmacion_otorgada=False,
+                        gestor_estado=gestor_estado_conversacional,
+                        resource_manager=obtener_resource_manager(),
+                        mensaje_usuario=mensaje_usuario,
+                        verificar_juego=verificar_juego,
+                    )
+                    if getattr(resultado_loc, "estado", None) == EstadoResultado.NEEDS_CONFIRMATION:
+                        fn_name_eff = "confirmar_accion"
+                        res_conf_norm = normalizar_resultado(resultado_loc, fn_name_eff)
+                        gestor_estado_conversacional.registrar_resultado_herramienta(
+                            origen,
+                            fn_name_eff,
+                            res_conf_norm,
+                            args=fn_args_in,
+                        )
+                        return fn_name_eff, res_conf_norm, None
+            else:
+                resultado_loc = "Error: Herramienta no encontrada."
+
+            if fn_name_eff == "tomar_captura":
+                captura_id_groq = getattr(resultado_loc, "evidencia", {}).get("captura_id") or (
+                    str(resultado_loc).split(":", 1)[1] if str(resultado_loc).startswith("CAPTURA_LISTA") else None
+                )
+                if captura_id_groq and ruta_captura_disponible(captura_id_groq):
+                    img_path_local = f"/captura/{captura_id_groq}"
+                    if origen == "pc":
+                        enviar_captura_al_telefono(captura_id_groq)
+
+            if fn_name_eff == "analizar_pantalla":
+                captura_id_vision = getattr(resultado_loc, "evidencia", {}).get("captura_id")
+                if captura_id_vision and ruta_captura_disponible(captura_id_vision):
+                    img_path_local = f"/captura/{captura_id_vision}"
+
+            if (
+                fn_name_eff == "buscar_en_web"
+                and getattr(resultado_loc, "ok", True)
+                and not str(resultado_loc).startswith(PREFIJOS_ERROR)
+            ):
+                resultado_loc = await resumir_busqueda(mensaje_usuario, resultado_loc)
+                fn_name_eff = "respuesta_busqueda"
+
+            res_norm_local = normalizar_resultado(resultado_loc, fn_name_eff)
+            gestor_estado_conversacional.registrar_resultado_herramienta(
+                origen,
+                fn_name_eff,
+                res_norm_local,
+                args=fn_args_in if isinstance(fn_args_in, dict) else {},
+            )
+            return fn_name_eff, res_norm_local, img_path_local
+
+        # 4. CAMINO AGÉNTICO ACOTADO (U-5.3)
+        if requiere_modo_agente(mensaje_usuario, tools_definiciones):
+            modelo_agente: Optional[str] = None
+            resolver_mod = getattr(proveedor, "resolver_modelo", None)
+            if callable(resolver_mod):
+                try:
+                    modelo_agente = resolver_mod(perfil="agent")
+                except Exception:
+                    modelo_agente = None
+
+            async def _llamar_llm_agente(sol: LLMRequest, *, perfil: str = "agent", paso_actual: int = 1) -> LLMResponse:
+                return await _generar_con_proveedor(
+                    proveedor,
+                    sol,
+                    perfil=perfil,
+                    pasos_agente=paso_actual,
+                )
+
+            planificador = PlanificadorAgente(
+                config=ConfigAgente.desde_entorno(),
+                ejecutar_tool_fn=_ejecutar_una_tool_llm,
+                llamar_llm_fn=_llamar_llm_agente,
+                resource_manager=obtener_resource_manager(),
+                on_inicio_plan=CALLBACK_INICIO_PLAN_AGENTE,
+            )
+            registro["modo_agente"] = True
+            try:
+                res_agente = await planificador.ejecutar(
+                    mensajes_iniciales=mensajes_llm,
+                    tools_definiciones=tools_definiciones or (),
+                    mensaje_usuario=mensaje_usuario,
+                    origen=origen,
+                    contexto_dinamico=ctx_fecha,
+                    modelo_agente=modelo_agente,
+                    temperature=0.2,
+                    reasoning_effort="low",
+                )
+            except LLMRateLimitError:
+                if proveedor.nombre == "ollama":
+                    raise HTTPException(status_code=429, detail="Ollama no puede aceptar más solicitudes ahora.")
+                registro["ruta"] = "sin_cuota"
+                return await responder_sin_cuota(origen, proveedor.nombre)
+            except LLMTimeoutError as e:
+                print(f"[!] Timeout del proveedor LLM (agente): {e}")
+                raise HTTPException(status_code=504, detail=f"Tiempo de espera agotado al contactar con la IA: {e}")
+            except Exception as e:
+                print(f"[ERROR LLM AGENTE] {e}")
+                raise HTTPException(status_code=500, detail=f"Error al contactar con la IA: {e}")
+
+            texto_final = res_agente.respuesta_voz
+            if (
+                not res_agente.pasos
+                and es_intencion_de_accion(mensaje_usuario)
+                and afirma_ejecucion_accion(texto_final)
+            ):
+                texto_final = "No pude realizar esa acción porque no se ejecutó ninguna herramienta en el sistema."
+            image_path_response = res_agente.image_path
+            gestor_estado_conversacional.registrar_turno(origen, mensaje_usuario, texto_final)
+            if res_agente.hubo_busqueda_web:
+                try:
+                    memoria.guardar_conversacion(mensaje_usuario, texto_final)
+                except RuntimeError as exc:
+                    print(f"[!] Memoria de conversación omitida: {exc}")
+            print(f"[Madeline] {texto_final}")
+            audio_path_response = await procesar_salida_de_voz(texto_final, origen)
+            return ChatResponse(
+                response=texto_final,
+                image_path=image_path_response,
+                audio_path=audio_path_response,
+                detalle=res_agente.detalle,
+            )
 
         solicitud = LLMRequest(
             mensajes=mensajes_llm,
@@ -6400,6 +6699,7 @@ async def _procesar_mensaje(
             temperature=0.2,
             max_tokens=350,
             reasoning_effort="low",
+            contexto_dinamico=ctx_fecha,
         )
 
         try:
@@ -6421,6 +6721,7 @@ async def _procesar_mensaje(
                 temperature=0.2,
                 max_tokens=350,
                 reasoning_effort="low",
+                contexto_dinamico=ctx_fecha,
             )
             try:
                 response = await _generar_con_proveedor(proveedor, solicitud_sin_tools)
@@ -6448,73 +6749,19 @@ async def _procesar_mensaje(
                 fn_args = tool_call.argumentos
 
                 print(f"[*] Tool call: {fn_name} {fn_args}")
-                registro["acciones"].append([fn_name, fn_args])
 
-                if not isinstance(fn_args, dict):
-                    resultado = Resultado(
-                        ok=False,
-                        mensaje=f"Error: argumentos inválidos para {fn_name}.",
-                        evidencia={"tipo_error": "validacion_argumentos", "tool": fn_name},
-                        estado=EstadoResultado.FAILURE,
-                    )
-                elif fn_name == "control_energia" and fn_args.get("accion") not in ("apagar", "reiniciar"):
-                    resultado = "No pude entender la acción de energía."
-                elif catalogo_tools.obtener(fn_name) is not None:
-                    es_explicativa = (
-                        es_pregunta_explicativa_o_hipotetica(mensaje_usuario)
-                        or bool(PATRON_PREGUNTA_CONCEPTUAL.search(mensaje_usuario))
-                    )
-                    if (es_explicativa or es_orden_negada(mensaje_usuario)) and fn_name != "buscar_en_web":
-                        print(f"[!] Tool call '{fn_name}' bloqueada: la consulta es explicativa/hipotética u orden negada.")
-                        msg_bloqueo = (
-                            "No se ejecutó ninguna acción porque tu consulta es una pregunta conceptual o explicativa."
-                            if es_explicativa
-                            else "No se ejecutó ninguna acción porque tu consulta es una orden negada."
-                        )
-                        resultado = Resultado(
-                            ok=False,
-                            mensaje=msg_bloqueo,
-                            evidencia={"bloqueada": True, "fn_name": fn_name},
-                            estado=EstadoResultado.FAILURE,
-                        )
-                    else:
-                        resultado = await catalogo_tools.ejecutar_tool(
-                            fn_name,
-                            fn_args,
-                            origen=origen,
-                            confirmacion_otorgada=False,
-                            gestor_estado=gestor_estado_conversacional,
-                            resource_manager=obtener_resource_manager(),
-                            mensaje_usuario=mensaje_usuario,
-                        )
-                        if getattr(resultado, "estado", None) == EstadoResultado.NEEDS_CONFIRMATION:
-                            fn_name = "confirmar_accion"
-                            resultados_tool.append((fn_name, fn_args, resultado))
-                            gestor_estado_conversacional.registrar_resultado_herramienta(origen, fn_name, resultado)
-                            break
-                else:
-                    resultado = "Error: Herramienta no encontrada."
-
-                if fn_name == "tomar_captura":
-                    captura_id_groq = getattr(resultado, "evidencia", {}).get("captura_id") or (
-                        str(resultado).split(":", 1)[1] if str(resultado).startswith("CAPTURA_LISTA") else None
-                    )
-                    if captura_id_groq and ruta_captura_disponible(captura_id_groq):
-                        image_path_response = f"/captura/{captura_id_groq}"
-                        if origen == "pc":
-                            enviar_captura_al_telefono(captura_id_groq)
-
-                if fn_name == "analizar_pantalla":
-                    captura_id_vision = getattr(resultado, "evidencia", {}).get("captura_id")
-                    if captura_id_vision and ruta_captura_disponible(captura_id_vision):
-                        image_path_response = f"/captura/{captura_id_vision}"
-
-                if fn_name == "buscar_en_web" and not str(resultado).startswith(PREFIJOS_ERROR):
-                    resultado = await resumir_busqueda(mensaje_usuario, resultado)
-                    fn_name = "respuesta_busqueda"
-
-                resultados_tool.append((fn_name, fn_args, resultado))
-                gestor_estado_conversacional.registrar_resultado_herramienta(origen, fn_name, resultado)
+                fn_name_final, res_norm_tc, img_tc = await _ejecutar_una_tool_llm(
+                    fn_name,
+                    fn_args,
+                    origen=origen,
+                    mensaje_usuario=mensaje_usuario,
+                    verificar_juego=True,
+                )
+                if img_tc:
+                    image_path_response = img_tc
+                resultados_tool.append((fn_name_final, fn_args, res_norm_tc))
+                if res_norm_tc.estado == EstadoResultado.NEEDS_CONFIRMATION:
+                    break
 
             partes_texto = []
             for nombre, args, res in resultados_tool:

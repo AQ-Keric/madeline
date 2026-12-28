@@ -17,6 +17,7 @@ from .base import (
     LLMToolChoice,
     LLMToolChoiceMode,
     LLMToolDefinition,
+    LLMUsage,
 )
 from .coordinator import (
     EstadoEndpoint,
@@ -36,6 +37,11 @@ from .exceptions import (
     LLMValidationError,
 )
 from .factory import crear_proveedor_llm
+from .metricas import (
+    clasificar_error_metrica,
+    registrar_metrica_llm,
+    resolver_ruta_metricas,
+)
 from .providers.gemini import GeminiPerfil, GeminiProvider
 from .providers.groq import GroqProvider
 from .providers.ollama import OllamaProvider
@@ -51,6 +57,10 @@ __all__ = [
     "LLMToolDefinition",
     "LLMToolChoice",
     "LLMToolChoiceMode",
+    "LLMUsage",
+    "clasificar_error_metrica",
+    "registrar_metrica_llm",
+    "resolver_ruta_metricas",
     "GroqProvider",
     "GeminiProvider",
     "GeminiPerfil",

@@ -23,6 +23,32 @@ class LLMRole(str, Enum):
     TOOL = "tool"
 
 
+@dataclass(frozen=True)
+class LLMUsage:
+    """Contadores opcionales de uso de tokens reportados por un proveedor LLM."""
+
+    prompt_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    cached_tokens: Optional[int] = None
+    thought_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        for campo in (
+            "prompt_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "thought_tokens",
+            "total_tokens",
+        ):
+            valor = getattr(self, campo)
+            if valor is not None and (type(valor) is not int or valor < 0):
+                raise LLMValidationError(
+                    f"El campo '{campo}' de LLMUsage debe ser un entero no negativo o None, "
+                    f"recibido: {valor!r}."
+                )
+
+
 @dataclass
 class LLMToolCall:
     """Representación normalizada de una llamada a herramienta generada por el LLM."""
@@ -30,6 +56,7 @@ class LLMToolCall:
     id: str
     nombre: str
     argumentos: dict[str, Any]
+    thought_signature: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id.strip():
@@ -56,6 +83,12 @@ class LLMToolCall:
                 f"recibido: {type(self.argumentos).__name__}."
             )
 
+        if self.thought_signature is not None:
+            if not isinstance(self.thought_signature, str) or not self.thought_signature.strip():
+                raise LLMValidationError(
+                    "thought_signature debe ser una cadena no vacía o None."
+                )
+
     @classmethod
     def from_raw(
         cls,
@@ -63,6 +96,7 @@ class LLMToolCall:
         nombre: str,
         raw_arguments: Union[str, dict[str, Any]],
         provider: Optional[str] = None,
+        thought_signature: Optional[str] = None,
     ) -> "LLMToolCall":
         """Construye un LLMToolCall a partir de argumentos crudos (dict o JSON string).
 
@@ -92,7 +126,12 @@ class LLMToolCall:
             )
 
         if isinstance(raw_arguments, dict):
-            return cls(id=id, nombre=nombre, argumentos=raw_arguments)
+            return cls(
+                id=id,
+                nombre=nombre,
+                argumentos=raw_arguments,
+                thought_signature=thought_signature,
+            )
 
         if isinstance(raw_arguments, str):
             try:
@@ -109,7 +148,12 @@ class LLMToolCall:
                     f"recibido: {type(parsed).__name__}.",
                     provider=provider,
                 )
-            return cls(id=id, nombre=nombre, argumentos=parsed)
+            return cls(
+                id=id,
+                nombre=nombre,
+                argumentos=parsed,
+                thought_signature=thought_signature,
+            )
 
         raise LLMValidationError(
             f"Tipo inesperado para los argumentos del tool call '{nombre}': "
@@ -127,6 +171,8 @@ class LLMMessage:
     nombre: Optional[str] = None
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     tool_call_id: Optional[str] = None
+    es_contexto_dinamico: bool = False
+    partes_raw: Optional[list[dict[str, Any]]] = None
 
     def __post_init__(self) -> None:
         # 1. Validación del rol
@@ -209,10 +255,37 @@ class LLMMessage:
                     "Los mensajes con rol TOOL deben tener contenido de texto (str con el resultado)."
                 )
 
+        # 6. Validación de contexto dinámico y partes_raw
+        if not isinstance(self.es_contexto_dinamico, bool):
+            raise LLMValidationError(
+                f"es_contexto_dinamico debe ser bool, recibido: {type(self.es_contexto_dinamico).__name__}."
+            )
+        if self.es_contexto_dinamico and self.rol != LLMRole.SYSTEM:
+            raise LLMValidationError(
+                f"Solo los mensajes con rol SYSTEM pueden marcarse como es_contexto_dinamico; "
+                f"rol recibido: {self.rol.value}."
+            )
+        if self.partes_raw is not None:
+            if self.rol != LLMRole.ASSISTANT:
+                raise LLMValidationError(
+                    f"Solo los mensajes con rol ASSISTANT pueden contener partes_raw; "
+                    f"rol recibido: {self.rol.value}."
+                )
+            if not isinstance(self.partes_raw, list) or not all(
+                isinstance(p, dict) for p in self.partes_raw
+            ):
+                raise LLMValidationError(
+                    "partes_raw debe ser una lista de diccionarios (list[dict]) o None."
+                )
+
     @classmethod
-    def system(cls, contenido: str) -> "LLMMessage":
+    def system(cls, contenido: str, *, es_contexto_dinamico: bool = False) -> "LLMMessage":
         """Crea un mensaje con rol del sistema."""
-        return cls(rol=LLMRole.SYSTEM, contenido=contenido)
+        return cls(
+            rol=LLMRole.SYSTEM,
+            contenido=contenido,
+            es_contexto_dinamico=es_contexto_dinamico,
+        )
 
     @classmethod
     def user(cls, contenido: str) -> "LLMMessage":
@@ -224,12 +297,15 @@ class LLMMessage:
         cls,
         contenido: Optional[str] = None,
         tool_calls: Optional[list[LLMToolCall]] = None,
+        *,
+        partes_raw: Optional[list[dict[str, Any]]] = None,
     ) -> "LLMMessage":
         """Crea un mensaje con rol del asistente."""
         return cls(
             rol=LLMRole.ASSISTANT,
             contenido=contenido,
             tool_calls=tool_calls or [],
+            partes_raw=partes_raw,
         )
 
     @classmethod
@@ -359,6 +435,7 @@ class LLMRequest:
     reasoning_effort: Optional[str] = None
     timeout: Optional[float] = None
     model: Optional[str] = None
+    contexto_dinamico: Optional[str] = None
 
     def __post_init__(self) -> None:
         # Validación de mensajes
@@ -469,6 +546,12 @@ class LLMRequest:
                     f"El valor de reasoning_effort ('{self.reasoning_effort}') no debe contener espacios al inicio o al final."
                 )
 
+        # Validación de contexto_dinamico
+        if self.contexto_dinamico is not None and not isinstance(self.contexto_dinamico, str):
+            raise LLMValidationError(
+                f"contexto_dinamico debe ser str o None, recibido: {type(self.contexto_dinamico).__name__}."
+            )
+
 
 @dataclass
 class LLMResponse:
@@ -479,6 +562,8 @@ class LLMResponse:
     finish_reason: Optional[str] = None
     modelo: str = ""
     proveedor: str = ""
+    usage: Optional[LLMUsage] = None
+    partes_raw: Optional[list[dict[str, Any]]] = None
 
     def __post_init__(self) -> None:
         if self.texto is not None and not isinstance(self.texto, str):
@@ -511,6 +596,17 @@ class LLMResponse:
             raise LLMValidationError(
                 f"proveedor de la respuesta debe ser str, recibido: {type(self.proveedor).__name__}."
             )
+        if self.usage is not None and not isinstance(self.usage, LLMUsage):
+            raise LLMValidationError(
+                f"usage debe ser LLMUsage o None, recibido: {type(self.usage).__name__}."
+            )
+        if self.partes_raw is not None:
+            if not isinstance(self.partes_raw, list) or not all(
+                isinstance(p, dict) for p in self.partes_raw
+            ):
+                raise LLMValidationError(
+                    "partes_raw debe ser una lista de diccionarios (list[dict]) o None."
+                )
 
 
 class LLMProvider(ABC):

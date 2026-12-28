@@ -242,6 +242,7 @@ def estado_sistema_detallado(
             "perfil_activo": "DESCONOCIDO",
             "en_juego": False,
             "motivo": "no_disponible",
+            "juego_detectado": None,
         }
     else:
         if hasattr(rm, "perfil_activo"):
@@ -254,23 +255,39 @@ def estado_sistema_detallado(
         else:
             perfil_raw = "DEFAULT"
         perfil_val = str(getattr(perfil_raw, "value", getattr(perfil_raw, "name", perfil_raw)))
-        es_juego_fn = getattr(rm, "es_perfil_juego", None)
-        if callable(es_juego_fn):
+        juego_det: Optional[str] = None
+        motivo_rec = "OK"
+        esta_juego_fn = getattr(rm, "esta_en_modo_juego", None)
+        if callable(esta_juego_fn):
             try:
-                en_juego = bool(es_juego_fn(perfil_val))
+                en_juego_raw, motivo_raw, juego_det_raw = esta_juego_fn()
+                en_juego = bool(en_juego_raw)
+                motivo_rec = str(motivo_raw)
+                juego_det = str(juego_det_raw) if juego_det_raw is not None else None
             except Exception:
                 en_juego = False
+                motivo_rec = "OK"
+                juego_det = None
         else:
-            perfil_norm = perfil_val.strip().lower()
-            en_juego = (
-                perfil_norm in {"juego", "modo juego", "modo_juego", "perfil_juego", "perfil_mmo", "game", "gaming"}
-                or "juego" in perfil_norm
-                or "gaming" in perfil_norm
-            )
+            es_juego_fn = getattr(rm, "es_perfil_juego", None)
+            if callable(es_juego_fn):
+                try:
+                    en_juego = bool(es_juego_fn(perfil_val))
+                except Exception:
+                    en_juego = False
+            else:
+                perfil_norm = perfil_val.strip().lower()
+                en_juego = (
+                    perfil_norm in {"juego", "modo juego", "modo_juego", "perfil_juego", "perfil_mmo", "game", "gaming"}
+                    or "juego" in perfil_norm
+                    or "gaming" in perfil_norm
+                )
+            motivo_rec = "PERFIL_JUEGO" if en_juego else "OK"
         recursos = {
             "perfil_activo": perfil_val,
             "en_juego": en_juego,
-            "motivo": "PERFIL_JUEGO" if en_juego else "OK",
+            "motivo": motivo_rec,
+            "juego_detectado": juego_det,
         }
 
     return {

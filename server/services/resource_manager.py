@@ -35,6 +35,7 @@ DEFAULT_CPU_CRITICA_PCT: float = float(os.getenv("MADELINE_RES_CPU_CRITICA_PCT",
 DEFAULT_GPU_MAX_PCT: float = float(os.getenv("MADELINE_RES_GPU_MAX_PCT", "15.0"))
 DEFAULT_GPU_CRITICA_PCT: float = float(os.getenv("MADELINE_RES_GPU_CRITICA_PCT", "50.0"))
 DEFAULT_TTL_PROCESOS: float = float(os.getenv("MADELINE_RES_PROC_TTL", "1.5"))
+DEFAULT_TTL_JUEGO_ACTIVO: float = float(os.getenv("MADELINE_RES_JUEGO_TTL", "5.0"))
 
 # Clases de ventana de aplicaciones que NUNCA deben considerarse juegos por su título
 CLASES_NO_JUEGO_DEFAULT: Set[str] = {
@@ -176,6 +177,7 @@ class ResourceManager:
         gpu_max_pct: Optional[float] = None,
         gpu_critica_pct: Optional[float] = None,
         ttl_procesos_segundos: Optional[float] = None,
+        ttl_juego_activo_segundos: Optional[float] = None,
         clases_no_juego: Optional[Set[str]] = None,
         clases_juego: Optional[Set[str]] = None,
         titulos_juego: Optional[List[re.Pattern]] = None,
@@ -212,6 +214,11 @@ class ResourceManager:
         self.ttl_procesos_segundos = (
             ttl_procesos_segundos if ttl_procesos_segundos is not None else DEFAULT_TTL_PROCESOS
         )
+        self.ttl_juego_activo_segundos = (
+            ttl_juego_activo_segundos
+            if ttl_juego_activo_segundos is not None
+            else DEFAULT_TTL_JUEGO_ACTIVO
+        )
 
         # Catálogo discriminado de juegos
         self._clases_no_juego: Set[str] = (
@@ -228,9 +235,11 @@ class ResourceManager:
             set(procesos_juego) if procesos_juego is not None else set(PROCESOS_JUEGOS_DEFAULT)
         )
 
-        # Estado de caché para lectura de procesos /proc
+        # Estado de caché para lectura de procesos /proc y estado de juego
         # (monotonic_timestamp, Optional[juego_detectado])
         self._cache_proc: Optional[Tuple[float, Optional[str]]] = None
+        self._cache_juego: Optional[Tuple[float, Optional[str]]] = None
+        self._gen_perfil: int = 0
 
         # Inyección de lectores (con carga diferida para evitar llamadas síncronas en import)
         if lector_sensores is None:
@@ -247,7 +256,9 @@ class ResourceManager:
         if lector_ventana_activa is None:
             def _lector_ventana_default() -> Optional[Dict[str, Any]]:
                 try:
-                    from .hyprland import obtener_ventana_activa
+                    from .hyprland import obtener_ruta_socket, obtener_ventana_activa
+                    if not (obtener_ruta_socket() or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")):
+                        return None
                     return obtener_ventana_activa()
                 except ImportError:
                     return None
@@ -258,7 +269,9 @@ class ResourceManager:
         if lector_clientes is None:
             def _lector_clientes_default() -> List[Dict[str, Any]]:
                 try:
-                    from .hyprland import obtener_clientes
+                    from .hyprland import obtener_clientes, obtener_ruta_socket
+                    if not (obtener_ruta_socket() or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")):
+                        return []
                     return obtener_clientes()
                 except ImportError:
                     return []
@@ -289,6 +302,9 @@ class ResourceManager:
         """Actualiza el perfil operativo activo de Madeline."""
         with self._lock:
             self._perfil_activo = str(perfil).strip()
+            self._gen_perfil += 1
+            self._cache_juego = None
+            self._cache_proc = None
 
     def obtener_perfil(self) -> str:
         """Devuelve el perfil operativo activo de Madeline."""
@@ -301,6 +317,29 @@ class ResourceManager:
         if p in PERFILES_JUEGO_DEFAULT:
             return True
         return "juego" in p or "gaming" in p
+
+    def esta_en_modo_juego(self, *, forzar_refresco: bool = False) -> Tuple[bool, str, Optional[str]]:
+        """Evalúa con caché corta si Madeline está en perfil JUEGO o con juego activo."""
+        if self.es_perfil_juego(self.obtener_perfil()):
+            return True, "PERFIL_JUEGO", None
+
+        ahora = time.monotonic()
+        with self._lock:
+            gen = self._gen_perfil
+            if not forzar_refresco and self._cache_juego is not None:
+                ts, juego_cached = self._cache_juego
+                if (ahora - ts) < self.ttl_juego_activo_segundos:
+                    return (
+                        bool(juego_cached),
+                        "JUEGO_EN_EJECUCION" if juego_cached else "OK",
+                        juego_cached,
+                    )
+
+        juego, _ = self.detectar_juego_activo(forzar_refresco=forzar_refresco)
+        with self._lock:
+            if self._gen_perfil == gen:
+                self._cache_juego = (time.monotonic(), juego)
+        return bool(juego), "JUEGO_EN_EJECUCION" if juego else "OK", juego
 
     # ------------------------------------------------------------------
     # Detección de juegos (Ventanas, Clientes y Procesos con Amortiguación)

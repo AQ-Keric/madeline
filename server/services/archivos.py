@@ -25,6 +25,7 @@ except ModuleNotFoundError as error:
 MAX_PROFUNDIDAD_BUSQUEDA: int = 4
 MAX_ENTRADAS_ESCANEO: int = 5000
 MAX_RESULTADOS_BUSQUEDA: int = 10
+DEFAULT_TIEMPO_MAX_ESCANEO_S: float = 2.5
 
 _SEGMENTOS_PROHIBIDOS: frozenset[str] = frozenset({
     ".ssh",
@@ -384,6 +385,48 @@ def _coincide_categoria(
     return False
 
 
+def _ordenar_dirs_por_mtime(
+    actual: Path,
+    nombres: list[str],
+    *,
+    excedio_fn: Optional[Callable[[], bool]] = None,
+) -> list[str]:
+    def _mtime(nombre: str) -> float:
+        if excedio_fn is not None and excedio_fn():
+            return 0.0
+        try:
+            return os.stat(actual / nombre).st_mtime
+        except OSError:
+            return 0.0
+
+    return sorted(nombres, key=_mtime, reverse=True)
+
+
+def _resolver_timeout_escaneo(
+    tiempo_max_s: Optional[float],
+) -> tuple[Optional[float], Optional[str]]:
+    if tiempo_max_s is None:
+        env_raw = os.getenv("MADELINE_ARCHIVOS_TIMEOUT_ESCANEO_S", "").strip()
+        if not env_raw:
+            return DEFAULT_TIEMPO_MAX_ESCANEO_S, None
+        try:
+            val_env = float(env_raw)
+        except ValueError:
+            return DEFAULT_TIEMPO_MAX_ESCANEO_S, None
+        if not math.isfinite(val_env) or val_env <= 0:
+            return DEFAULT_TIEMPO_MAX_ESCANEO_S, None
+        return val_env, None
+
+    if (
+        isinstance(tiempo_max_s, bool)
+        or not isinstance(tiempo_max_s, (int, float))
+        or not math.isfinite(float(tiempo_max_s))
+        or float(tiempo_max_s) <= 0
+    ):
+        return None, "Error: el parámetro 'tiempo_max_s' debe ser un número finito mayor que 0."
+    return float(tiempo_max_s), None
+
+
 def buscar_archivos_recientes(
     consulta: Optional[str] = None,
     categoria: Optional[str] = None,
@@ -392,8 +435,19 @@ def buscar_archivos_recientes(
     limite: int = 10,
     *,
     raices: Optional[Sequence[Path | str]] = None,
+    tiempo_max_s: Optional[float] = None,
+    reloj: Callable[[], float] = time.monotonic,
 ) -> Resultado:
     """Busca archivos recientes dentro de las raíces autorizadas con cotas estrictas."""
+    timeout_eff, err_timeout = _resolver_timeout_escaneo(tiempo_max_s)
+    if err_timeout is not None or timeout_eff is None:
+        return Resultado(
+            ok=False,
+            mensaje=err_timeout or "Error: parámetro 'tiempo_max_s' inválido.",
+            evidencia={"tipo_error": "validacion_argumentos"},
+            estado=EstadoResultado.FAILURE,
+        )
+
     raices_eff = obtener_raices_autorizadas(raices)
     if not raices_eff:
         return Resultado(
@@ -454,14 +508,86 @@ def buscar_archivos_recientes(
 
     encontrados: list[tuple[float, dict[str, Any]]] = []
     vistas: set[Path] = set()
+    carpetas_visitadas: set[Path] = set()
     escaneados = 0
     truncado_escaneo = False
+    tiempo_agotado = False
+    inicio = reloj()
 
-    for raiz in raices_eff:
-        if truncado_escaneo:
-            break
-        for dirpath, dirnames, filenames in os.walk(raiz, followlinks=False):
+    def _excedio_tiempo() -> bool:
+        nonlocal truncado_escaneo, tiempo_agotado
+        if (reloj() - inicio) >= timeout_eff:
+            truncado_escaneo = True
+            tiempo_agotado = True
+            return True
+        return False
+
+    def _procesar_archivo(cand: Path, raiz: Path) -> bool:
+        nonlocal escaneados, truncado_escaneo
+        if _excedio_tiempo():
+            return False
+        escaneados += 1
+        if escaneados > MAX_ENTRADAS_ESCANEO:
+            truncado_escaneo = True
+            return False
+
+        if cand.is_symlink() or es_ruta_sensible(cand) or cand.suffix.lower() in _EXTENSIONES_TEMPORALES_DESCARGA:
+            return True
+        try:
+            resuelta = cand.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return True
+        if not _esta_dentro_de_raices(resuelta, raices_eff) or es_ruta_sensible(resuelta):
+            return True
+        if resuelta in vistas or not resuelta.is_file():
+            return True
+
+        if ext_norm is not None and resuelta.suffix.lower() != ext_norm:
+            return True
+        if consulta_norm is not None and consulta_norm not in _normalizar_texto(resuelta.name):
+            return True
+        if cat_norm is not None and not _coincide_categoria(cat_norm, resuelta, raiz):
+            return True
+
+        try:
+            st = os.stat(resuelta)
+        except OSError:
+            return True
+
+        if cutoff_mtime is not None and st.st_mtime < cutoff_mtime:
+            return True
+
+        vistas.add(resuelta)
+        try:
+            carpeta_rel = str(resuelta.parent.relative_to(raiz))
+        except ValueError:
+            carpeta_rel = resuelta.parent.name
+        if carpeta_rel == ".":
+            carpeta_rel = raiz.name
+
+        encontrados.append((
+            st.st_mtime,
+            {
+                "nombre": resuelta.name,
+                "ruta": str(resuelta),
+                "carpeta": carpeta_rel,
+                "tamano_bytes": int(st.st_size),
+                "modificado": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+            },
+        ))
+        return True
+
+    def _escanear_carpeta(carpeta: Path, raiz: Path) -> None:
+        nonlocal truncado_escaneo
+        if truncado_escaneo or _excedio_tiempo():
+            return
+        for dirpath, dirnames, filenames in os.walk(carpeta, followlinks=False):
+            if truncado_escaneo or _excedio_tiempo():
+                return
             actual = Path(dirpath)
+            if actual in carpetas_visitadas:
+                dirnames[:] = []
+                continue
             try:
                 rel_dir = actual.relative_to(raiz)
                 profundidad = len(rel_dir.parts)
@@ -469,71 +595,79 @@ def buscar_archivos_recientes(
                 dirnames[:] = []
                 continue
 
+            carpetas_visitadas.add(actual)
             if profundidad >= MAX_PROFUNDIDAD_BUSQUEDA:
                 dirnames[:] = []
             else:
-                dirnames[:] = [
+                filtrados = [
                     d
                     for d in dirnames
                     if d.lower() not in _SEGMENTOS_PROHIBIDOS
                     and not (actual / d).is_symlink()
                     and not _contiene_segmento_prohibido(actual / d)
+                    and (actual / d) not in carpetas_visitadas
                 ]
+                dirnames[:] = _ordenar_dirs_por_mtime(actual, filtrados, excedio_fn=_excedio_tiempo)
 
             for nombre in filenames:
-                escaneados += 1
-                if escaneados > MAX_ENTRADAS_ESCANEO:
-                    truncado_escaneo = True
+                if not _procesar_archivo(actual / nombre, raiz):
+                    return
+
+    nombres_cat_prioridad = (
+        _NOMBRES_CARPETA_CATEGORIA.get(cat_norm, frozenset({cat_norm})) | {cat_norm}
+        if cat_norm is not None
+        else frozenset()
+    )
+
+    for raiz in raices_eff:
+        if truncado_escaneo or _excedio_tiempo():
+            break
+        if cat_norm is not None:
+            dirs_prio: list[str] = []
+            dirs_resto: list[str] = []
+            archivos_raiz: list[Path] = []
+            try:
+                with os.scandir(raiz) as it:
+                    for entry in it:
+                        nombre_e = entry.name
+                        ruta_e = raiz / nombre_e
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if nombre_e.lower() in _SEGMENTOS_PROHIBIDOS or _contiene_segmento_prohibido(ruta_e):
+                                continue
+                            if _normalizar_texto(nombre_e) in nombres_cat_prioridad:
+                                dirs_prio.append(nombre_e)
+                            else:
+                                dirs_resto.append(nombre_e)
+                        elif entry.is_file(follow_symlinks=False):
+                            archivos_raiz.append(ruta_e)
+            except OSError:
+                continue
+
+            carpetas_visitadas.add(raiz)
+            for d in _ordenar_dirs_por_mtime(raiz, dirs_prio, excedio_fn=_excedio_tiempo):
+                if truncado_escaneo:
                     break
-
-                cand = actual / nombre
-                if cand.is_symlink() or es_ruta_sensible(cand) or cand.suffix.lower() in _EXTENSIONES_TEMPORALES_DESCARGA:
-                    continue
+                _escanear_carpeta(raiz / d, raiz)
+            def _mtime_arch(p: Path) -> float:
+                if _excedio_tiempo():
+                    return 0.0
                 try:
-                    resuelta = cand.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    continue
-                if not _esta_dentro_de_raices(resuelta, raices_eff) or es_ruta_sensible(resuelta):
-                    continue
-                if resuelta in vistas or not resuelta.is_file():
-                    continue
-
-                if ext_norm is not None and resuelta.suffix.lower() != ext_norm:
-                    continue
-                if consulta_norm is not None and consulta_norm not in _normalizar_texto(resuelta.name):
-                    continue
-                if cat_norm is not None and not _coincide_categoria(cat_norm, resuelta, raiz):
-                    continue
-
-                try:
-                    st = os.stat(resuelta)
+                    return os.stat(p).st_mtime
                 except OSError:
-                    continue
+                    return 0.0
 
-                if cutoff_mtime is not None and st.st_mtime < cutoff_mtime:
-                    continue
-
-                vistas.add(resuelta)
-                try:
-                    carpeta_rel = str(resuelta.parent.relative_to(raiz))
-                except ValueError:
-                    carpeta_rel = resuelta.parent.name
-                if carpeta_rel == ".":
-                    carpeta_rel = raiz.name
-
-                encontrados.append((
-                    st.st_mtime,
-                    {
-                        "nombre": resuelta.name,
-                        "ruta": str(resuelta),
-                        "carpeta": carpeta_rel,
-                        "tamano_bytes": int(st.st_size),
-                        "modificado": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                    },
-                ))
-
-            if truncado_escaneo:
-                break
+            archivos_raiz_orden = sorted(archivos_raiz, key=_mtime_arch, reverse=True) if not truncado_escaneo else []
+            for archivo_r in archivos_raiz_orden:
+                if truncado_escaneo or not _procesar_archivo(archivo_r, raiz):
+                    break
+            for d in _ordenar_dirs_por_mtime(raiz, dirs_resto, excedio_fn=_excedio_tiempo):
+                if truncado_escaneo:
+                    break
+                _escanear_carpeta(raiz / d, raiz)
+        else:
+            _escanear_carpeta(raiz, raiz)
 
     encontrados.sort(key=lambda item: item[0], reverse=True)
     total = len(encontrados)
@@ -547,6 +681,7 @@ def buscar_archivos_recientes(
                 "archivos": [],
                 "total_encontrados": 0,
                 "truncado_escaneo": truncado_escaneo,
+                "tiempo_agotado": tiempo_agotado,
             },
             estado=EstadoResultado.SUCCESS,
         )
@@ -563,6 +698,7 @@ def buscar_archivos_recientes(
             "archivos": items,
             "total_encontrados": total,
             "truncado_escaneo": truncado_escaneo,
+            "tiempo_agotado": tiempo_agotado,
         },
         estado=EstadoResultado.SUCCESS,
     )

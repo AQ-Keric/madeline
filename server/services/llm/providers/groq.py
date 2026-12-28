@@ -30,6 +30,7 @@ from ..base import (
     LLMToolChoice,
     LLMToolChoiceMode,
     LLMToolDefinition,
+    LLMUsage,
 )
 from ..exceptions import (
     LLMConfigurationError,
@@ -237,18 +238,30 @@ class GroqProvider(LLMProvider):
                 provider="groq",
             ) from exc
 
-    def _convertir_mensajes(self, mensajes: list[LLMMessage]) -> list[dict[str, Any]]:
+    def _convertir_mensajes(
+        self,
+        mensajes: list[LLMMessage],
+        contexto_dinamico: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
         """Convierte una lista de LLMMessage del dominio al formato de mensajes de Groq/OpenAI."""
         groq_messages: list[dict[str, Any]] = []
+        bloques_dinamicos: list[str] = []
+
+        if contexto_dinamico is not None and contexto_dinamico.strip():
+            bloques_dinamicos.append(contexto_dinamico.strip())
 
         for msg in mensajes:
             rol = msg.rol.value if isinstance(msg.rol, LLMRole) else str(msg.rol)
 
             if rol == LLMRole.SYSTEM.value:
-                groq_messages.append({
-                    "role": "system",
-                    "content": msg.contenido or "",
-                })
+                if msg.es_contexto_dinamico:
+                    if msg.contenido and msg.contenido.strip():
+                        bloques_dinamicos.append(msg.contenido.strip())
+                else:
+                    groq_messages.append({
+                        "role": "system",
+                        "content": msg.contenido or "",
+                    })
             elif rol == LLMRole.USER.value:
                 groq_messages.append({
                     "role": "user",
@@ -281,6 +294,15 @@ class GroqProvider(LLMProvider):
                 if msg.nombre:
                     payload["name"] = msg.nombre
                 groq_messages.append(payload)
+
+        if bloques_dinamicos:
+            texto_din = "\n".join(bloques_dinamicos)
+            primer_sys = next((m for m in groq_messages if m.get("role") == "system"), None)
+            if primer_sys is not None:
+                base_sys = primer_sys.get("content") or ""
+                primer_sys["content"] = f"{base_sys}\n{texto_din}" if base_sys else texto_din
+            else:
+                groq_messages.insert(0, {"role": "system", "content": texto_din})
 
         return groq_messages
 
@@ -437,12 +459,32 @@ class GroqProvider(LLMProvider):
                     provider="groq",
                 )
 
+            usage_llm: Optional[LLMUsage] = None
+            usage_obj = getattr(response, "usage", None)
+            if usage_obj is not None:
+                def _int_no_neg(val: Any) -> Optional[int]:
+                    return val if type(val) is int and val >= 0 else None
+
+                p_tok = _int_no_neg(getattr(usage_obj, "prompt_tokens", None))
+                o_tok = _int_no_neg(getattr(usage_obj, "completion_tokens", None))
+                t_tok = _int_no_neg(getattr(usage_obj, "total_tokens", None))
+                det = getattr(usage_obj, "prompt_tokens_details", None)
+                c_tok = _int_no_neg(getattr(det, "cached_tokens", None)) if det is not None else None
+                if any(v is not None for v in (p_tok, o_tok, c_tok, t_tok)):
+                    usage_llm = LLMUsage(
+                        prompt_tokens=p_tok,
+                        output_tokens=o_tok,
+                        cached_tokens=c_tok,
+                        total_tokens=t_tok,
+                    )
+
             return LLMResponse(
                 texto=texto,
                 tool_calls=tool_calls,
                 finish_reason=finish_reason,
                 modelo=modelo,
                 proveedor="groq",
+                usage=usage_llm,
             )
         except LLMError:
             raise
@@ -471,7 +513,10 @@ class GroqProvider(LLMProvider):
         target_model = solicitud.model or self._default_model
         params: dict[str, Any] = {
             "model": target_model,
-            "messages": self._convertir_mensajes(solicitud.mensajes),
+            "messages": self._convertir_mensajes(
+                solicitud.mensajes,
+                contexto_dinamico=solicitud.contexto_dinamico,
+            ),
         }
 
         if solicitud.tools:

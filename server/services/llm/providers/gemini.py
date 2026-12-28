@@ -10,6 +10,7 @@ perfiles explícitos `FAST`, `AGENT` y `VISION`.
 from __future__ import annotations
 
 import base64
+import copy
 from enum import Enum
 import itertools
 import json
@@ -32,6 +33,7 @@ from ..base import (
     LLMToolChoice,
     LLMToolChoiceMode,
     LLMToolDefinition,
+    LLMUsage,
 )
 from ..exceptions import (
     LLMConfigurationError,
@@ -735,6 +737,7 @@ class GeminiProvider(LLMProvider):
                 reasoning_effort=solicitud.reasoning_effort,
                 timeout=solicitud.timeout,
                 model=modelo_perfil,
+                contexto_dinamico=solicitud.contexto_dinamico,
             )
         else:
             solicitud_efectiva = solicitud
@@ -743,8 +746,26 @@ class GeminiProvider(LLMProvider):
     def _construir_payload(self, solicitud: LLMRequest) -> dict[str, Any]:
         """Convierte LLMRequest al payload REST `generateContent` de Gemini."""
         system_parts: list[dict[str, str]] = []
+        bloques_dinamicos: list[str] = []
         contents: list[dict[str, Any]] = []
         mapa_ids: dict[str, str] = {}
+        ids_nativos_fc: set[str] = set()
+
+        if solicitud.contexto_dinamico is not None and solicitud.contexto_dinamico.strip():
+            bloques_dinamicos.append(solicitud.contexto_dinamico.strip())
+
+        ultimo_user_idx: Optional[int] = None
+        for idx, msg in enumerate(solicitud.mensajes):
+            rol_tmp = msg.rol.value if isinstance(msg.rol, LLMRole) else str(msg.rol)
+            if rol_tmp == LLMRole.USER.value:
+                ultimo_user_idx = idx
+            elif rol_tmp == LLMRole.SYSTEM.value and msg.es_contexto_dinamico:
+                if msg.contenido and msg.contenido.strip():
+                    bloques_dinamicos.append(msg.contenido.strip())
+
+        part_dinamico: Optional[dict[str, Any]] = None
+        if bloques_dinamicos:
+            part_dinamico = {"text": "[Contexto del turno]\n" + "\n\n".join(bloques_dinamicos)}
 
         def _agregar_turno(role: str, parts: list[dict[str, Any]]) -> None:
             if not parts:
@@ -754,27 +775,57 @@ class GeminiProvider(LLMProvider):
             else:
                 contents.append({"role": role, "parts": list(parts)})
 
-        for msg in solicitud.mensajes:
+        if part_dinamico is not None and ultimo_user_idx is None:
+            _agregar_turno("user", [part_dinamico])
+
+        for idx, msg in enumerate(solicitud.mensajes):
             rol = msg.rol.value if isinstance(msg.rol, LLMRole) else str(msg.rol)
             if rol == LLMRole.SYSTEM.value:
-                system_parts.append({"text": msg.contenido or ""})
+                if not msg.es_contexto_dinamico:
+                    system_parts.append({"text": msg.contenido or ""})
             elif rol == LLMRole.USER.value:
-                _agregar_turno("user", [{"text": msg.contenido or ""}])
+                partes_user: list[dict[str, Any]] = []
+                if part_dinamico is not None and idx == ultimo_user_idx:
+                    partes_user.append(part_dinamico)
+                partes_user.append({"text": msg.contenido or ""})
+                _agregar_turno("user", partes_user)
             elif rol == LLMRole.ASSISTANT.value:
-                parts: list[dict[str, Any]] = []
-                if msg.contenido is not None and msg.contenido != "":
-                    parts.append({"text": msg.contenido})
-                elif not msg.tool_calls and msg.contenido == "":
-                    parts.append({"text": ""})
                 for tc in msg.tool_calls:
                     mapa_ids[tc.id] = tc.nombre
-                    parts.append({
-                        "functionCall": {
-                            "name": tc.nombre,
-                            "args": tc.argumentos,
+                if msg.partes_raw is not None:
+                    for p in msg.partes_raw:
+                        if not isinstance(p, dict) or p.get("thought") is True:
+                            continue
+                        fc_raw = p.get("functionCall")
+                        if isinstance(fc_raw, dict):
+                            fc_name = fc_raw.get("name")
+                            fc_id = fc_raw.get("id")
+                            if (
+                                isinstance(fc_name, str)
+                                and fc_name.strip()
+                                and isinstance(fc_id, str)
+                                and fc_id.strip()
+                            ):
+                                mapa_ids[fc_id] = fc_name
+                                ids_nativos_fc.add(fc_id)
+                    _agregar_turno("model", copy.deepcopy(msg.partes_raw))
+                else:
+                    parts: list[dict[str, Any]] = []
+                    if msg.contenido is not None and msg.contenido != "":
+                        parts.append({"text": msg.contenido})
+                    elif not msg.tool_calls and msg.contenido == "":
+                        parts.append({"text": ""})
+                    for tc in msg.tool_calls:
+                        part_fc: dict[str, Any] = {
+                            "functionCall": {
+                                "name": tc.nombre,
+                                "args": tc.argumentos,
+                            }
                         }
-                    })
-                _agregar_turno("model", parts)
+                        if tc.thought_signature is not None:
+                            part_fc["thoughtSignature"] = tc.thought_signature
+                        parts.append(part_fc)
+                    _agregar_turno("model", parts)
             elif rol == LLMRole.TOOL.value:
                 fn_name = msg.nombre or (mapa_ids.get(msg.tool_call_id) if msg.tool_call_id else None)
                 if not fn_name:
@@ -788,10 +839,10 @@ class GeminiProvider(LLMProvider):
                 except Exception:
                     parsed = None
                 resp_dict = parsed if isinstance(parsed, dict) else {"result": contenido_raw}
-                _agregar_turno(
-                    "user",
-                    [{"functionResponse": {"name": fn_name, "response": resp_dict}}],
-                )
+                fr: dict[str, Any] = {"name": fn_name, "response": resp_dict}
+                if msg.tool_call_id and msg.tool_call_id in ids_nativos_fc:
+                    fr["id"] = msg.tool_call_id
+                _agregar_turno("user", [{"functionResponse": fr}])
 
         if not contents:
             raise LLMValidationError(
@@ -991,7 +1042,16 @@ class GeminiProvider(LLMProvider):
                         provider="gemini",
                     )
 
-                tool_calls.append(LLMToolCall(id=tc_id, nombre=fn_name, argumentos=fn_args))
+                sig_raw = part.get("thoughtSignature")
+                sig = sig_raw if isinstance(sig_raw, str) and sig_raw.strip() else None
+                tool_calls.append(
+                    LLMToolCall(
+                        id=tc_id,
+                        nombre=fn_name,
+                        argumentos=fn_args,
+                        thought_signature=sig,
+                    )
+                )
 
         if finish_upper == "MALFORMED_FUNCTION_CALL" and not tool_calls:
             raise LLMToolCallRejectionError(
@@ -1019,12 +1079,43 @@ class GeminiProvider(LLMProvider):
             else target_model
         )
 
+        partes_raw_resp: Optional[list[dict[str, Any]]] = None
+        if parts and any(
+            isinstance(p, dict)
+            and ("functionCall" in p or "thoughtSignature" in p or p.get("thought") is True)
+            for p in parts
+        ):
+            partes_raw_resp = copy.deepcopy(parts)
+
+        usage_obj: Optional[LLMUsage] = None
+        usage_meta = data.get("usageMetadata")
+        if isinstance(usage_meta, dict):
+            def _leer_tok(clave: str) -> Optional[int]:
+                val = usage_meta.get(clave)
+                return val if type(val) is int and val >= 0 else None
+
+            p_tok = _leer_tok("promptTokenCount")
+            o_tok = _leer_tok("candidatesTokenCount")
+            c_tok = _leer_tok("cachedContentTokenCount")
+            th_tok = _leer_tok("thoughtsTokenCount")
+            t_tok = _leer_tok("totalTokenCount")
+            if any(v is not None for v in (p_tok, o_tok, c_tok, th_tok, t_tok)):
+                usage_obj = LLMUsage(
+                    prompt_tokens=p_tok,
+                    output_tokens=o_tok,
+                    cached_tokens=c_tok,
+                    thought_tokens=th_tok,
+                    total_tokens=t_tok,
+                )
+
         return LLMResponse(
             texto=texto,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             modelo=modelo_resp,
             proveedor="gemini",
+            usage=usage_obj,
+            partes_raw=partes_raw_resp,
         )
 
     async def _post_generate_content(

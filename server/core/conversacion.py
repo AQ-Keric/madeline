@@ -219,8 +219,10 @@ class PoliticaVigencia:
     ttl_turno_tibio_s: float = 300.0
     ttl_entidad_activa_s: float = 300.0
     ttl_ultimo_resultado_s: float = 300.0
+    ttl_objeto_sesion_s: float = 300.0
     max_turnos: int = 1
     max_entidades_activas: int = 4
+    max_objetos_sesion: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +335,23 @@ class DesambiguacionPendiente:
 
 
 @dataclass(frozen=True, slots=True)
+class ObjetoSesionReciente:
+    tipo: str
+    etiqueta: str
+    ruta: Optional[str] = None
+    recibo_id: Optional[str] = None
+    categoria: Optional[str] = None
+    tool: str = ""
+    metadatos: Mapping[str, Any] = MappingProxyType({})
+    actualizado_en: float = 0.0
+    ttl_s: float = 300.0
+    origen: str = "pc"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metadatos", _congelar_mapping(self.metadatos, estricto=False))
+
+
+@dataclass(frozen=True, slots=True)
 class InstantaneaEstadoConversacional:
     origen: str
     fase: FaseConversacional
@@ -344,6 +363,7 @@ class InstantaneaEstadoConversacional:
     ultimo_resultado: Any
     entidades_activas: Mapping[str, EntidadActiva]
     desambiguacion_pendiente: Optional[DesambiguacionPendiente] = None
+    objetos_sesion: tuple[ObjetoSesionReciente, ...] = ()
 
 
 _TIPOS_SNAPSHOT = (
@@ -354,6 +374,7 @@ _TIPOS_SNAPSHOT = (
     OpcionDesambiguacion,
     DesambiguacionPendiente,
     EntidadActiva,
+    ObjetoSesionReciente,
     ResultadoReciente,
     InstantaneaEstadoConversacional,
 )
@@ -459,6 +480,7 @@ def evaluar_fase_conversacional(
     turnos_tibios: tuple[TurnoSnapshot, ...],
     entidades_activas: Mapping[str, EntidadActiva],
     ultimo_resultado_vigente: bool,
+    objetos_sesion: tuple[ObjetoSesionReciente, ...] = (),
 ) -> FaseConversacional:
     """Evalúa la fase conversacional respetando precedencia estricta."""
     if confirmacion_vigente:
@@ -475,7 +497,7 @@ def evaluar_fase_conversacional(
         )
     ):
         return FaseConversacional.ACTIVA_CALIENTE
-    if turnos_tibios or accion_reciente is not None or entidades_activas or ultimo_resultado_vigente:
+    if turnos_tibios or accion_reciente is not None or entidades_activas or objetos_sesion or ultimo_resultado_vigente:
         return FaseConversacional.ACTIVA_TIBIA
     return FaseConversacional.INACTIVA
 
@@ -493,6 +515,7 @@ class _EstadoConversacionalOrigen:
         "ultimo_resultado",
         "ultimo_resultado_raw",
         "entidades_activas",
+        "objetos_sesion",
         "ultima_actividad",
     )
 
@@ -506,6 +529,7 @@ class _EstadoConversacionalOrigen:
         self.ultimo_resultado: Optional[ResultadoReciente] = None
         self.ultimo_resultado_raw: Any = None
         self.entidades_activas: dict[str, EntidadActiva] = {}
+        self.objetos_sesion: list[ObjetoSesionReciente] = []
         self.ultima_actividad: Optional[float] = None
 
 
@@ -571,6 +595,10 @@ class GestorEstadoConversacional:
             ]
             for tipo in expiradas:
                 del estado.entidades_activas[tipo]
+            estado.objetos_sesion[:] = [
+                obj for obj in estado.objetos_sesion
+                if calcular_edad(obj.actualizado_en, ahora=referencia) <= obj.ttl_s
+            ]
 
     def obtener_instantanea(
         self,
@@ -618,6 +646,7 @@ class GestorEstadoConversacional:
 
             ultimo_res = estado.ultimo_resultado.valor if estado.ultimo_resultado is not None else None
             entidades_proxy = MappingProxyType(dict(estado.entidades_activas))
+            objetos_snap = tuple(reversed(estado.objetos_sesion))
             turnos_calientes = tuple(calientes)
             turnos_tibios = tuple(tibios)
             fase = evaluar_fase_conversacional(
@@ -628,6 +657,7 @@ class GestorEstadoConversacional:
                 turnos_tibios=turnos_tibios,
                 entidades_activas=entidades_proxy,
                 ultimo_resultado_vigente=estado.ultimo_resultado is not None,
+                objetos_sesion=objetos_snap,
             )
             return InstantaneaEstadoConversacional(
                 origen=canal,
@@ -640,6 +670,7 @@ class GestorEstadoConversacional:
                 ultimo_resultado=ultimo_res,
                 entidades_activas=entidades_proxy,
                 desambiguacion_pendiente=estado.desambiguacion,
+                objetos_sesion=objetos_snap,
             )
 
     def registrar_turno(
@@ -722,6 +753,168 @@ class GestorEstadoConversacional:
         with self._lock:
             estado = self._estado(origen)
             estado.entidades_activas.pop(tipo, None)
+
+    def registrar_objeto_sesion(
+        self,
+        origen: str,
+        tipo: str,
+        etiqueta: str,
+        *,
+        ruta: Optional[str] = None,
+        recibo_id: Optional[str] = None,
+        categoria: Optional[str] = None,
+        tool: str = "",
+        metadatos: Optional[Mapping[str, Any]] = None,
+        ttl_s: Optional[float] = None,
+        timestamp: Optional[float] = None,
+    ) -> ObjetoSesionReciente:
+        ahora = time.monotonic() if timestamp is None else float(timestamp)
+        ttl = self.politica.ttl_objeto_sesion_s if ttl_s is None else float(ttl_s)
+        meta_congelados = _congelar_mapping(metadatos, estricto=False)
+        ruta_norm = str(ruta) if ruta is not None else None
+        recibo_norm = str(recibo_id) if recibo_id is not None else None
+        with self._lock:
+            canal = self._validar_origen(origen)
+            estado = self._estados[canal]
+            estado.objetos_sesion[:] = [
+                o
+                for o in estado.objetos_sesion
+                if calcular_edad(o.actualizado_en, ahora=ahora) <= o.ttl_s
+                and (
+                    (o.tipo, o.ruta) != (str(tipo), ruta_norm)
+                    if ruta_norm is not None
+                    else (o.tipo, o.ruta, o.recibo_id) != (str(tipo), ruta_norm, recibo_norm)
+                )
+            ]
+            obj = ObjetoSesionReciente(
+                tipo=str(tipo),
+                etiqueta=str(etiqueta),
+                ruta=ruta_norm,
+                recibo_id=recibo_norm,
+                categoria=str(categoria) if categoria is not None else None,
+                tool=str(tool),
+                metadatos=meta_congelados,
+                actualizado_en=ahora,
+                ttl_s=ttl,
+                origen=canal,
+            )
+            estado.objetos_sesion.append(obj)
+            if self.politica.max_objetos_sesion > 0 and len(estado.objetos_sesion) > self.politica.max_objetos_sesion:
+                estado.objetos_sesion[:] = estado.objetos_sesion[-self.politica.max_objetos_sesion:]
+            estado.ultima_actividad = ahora
+            return obj
+
+    def obtener_objetos_sesion(
+        self,
+        origen: str,
+        *,
+        tipo: Optional[str] = None,
+        ahora: Optional[float] = None,
+    ) -> tuple[ObjetoSesionReciente, ...]:
+        referencia = time.monotonic() if ahora is None else ahora
+        with self._lock:
+            estado = self._estado(origen)
+            estado.objetos_sesion[:] = [
+                o for o in estado.objetos_sesion
+                if calcular_edad(o.actualizado_en, ahora=referencia) <= o.ttl_s
+            ]
+            items = list(reversed(estado.objetos_sesion))
+            if tipo is not None:
+                items = [o for o in items if o.tipo == tipo]
+            return tuple(items)
+
+    def limpiar_objetos_sesion(self, origen: str) -> None:
+        with self._lock:
+            estado = self._estado(origen)
+            estado.objetos_sesion.clear()
+
+    def _registrar_objetos_desde_resultado(
+        self,
+        canal: str,
+        nombre_tool: str,
+        args_dict: Mapping[str, Any],
+        res_norm: Resultado,
+        ahora: float,
+    ) -> None:
+        if not res_norm.ok:
+            return
+        evidencia = res_norm.evidencia if isinstance(res_norm.evidencia, Mapping) else {}
+        if nombre_tool == "buscar_archivos_recientes":
+            archivos_ev = evidencia.get("archivos")
+            if isinstance(archivos_ev, list):
+                for item in reversed(archivos_ev[:3]):
+                    if isinstance(item, Mapping):
+                        ruta = item.get("ruta")
+                        nombre = item.get("nombre") or (PurePath(str(ruta)).name if ruta else "")
+                        if nombre:
+                            self.registrar_objeto_sesion(
+                                canal,
+                                "archivo",
+                                str(nombre),
+                                ruta=str(ruta) if ruta is not None else None,
+                                categoria=str(item.get("carpeta")) if item.get("carpeta") is not None else None,
+                                tool=nombre_tool,
+                                timestamp=ahora,
+                            )
+        elif nombre_tool == "abrir_archivo":
+            ruta = evidencia.get("ruta") or args_dict.get("ruta")
+            if ruta:
+                etiqueta = evidencia.get("nombre") or PurePath(str(ruta)).name
+                self.registrar_objeto_sesion(
+                    canal,
+                    "archivo",
+                    str(etiqueta),
+                    ruta=str(ruta),
+                    tool=nombre_tool,
+                    timestamp=ahora,
+                )
+        elif nombre_tool == "mover_archivo":
+            destino = evidencia.get("destino")
+            origen_mov = evidencia.get("origen")
+            recibo_id = evidencia.get("recibo_id")
+            if destino:
+                if origen_mov and str(origen_mov) != str(destino):
+                    with self._lock:
+                        estado = self._estados[canal]
+                        estado.objetos_sesion[:] = [
+                            o for o in estado.objetos_sesion
+                            if o.ruta != str(origen_mov)
+                        ]
+                self.registrar_objeto_sesion(
+                    canal,
+                    "archivo",
+                    PurePath(str(destino)).name,
+                    ruta=str(destino),
+                    recibo_id=str(recibo_id) if recibo_id is not None else None,
+                    tool=nombre_tool,
+                    metadatos={"origen": origen_mov, "destino": destino},
+                    timestamp=ahora,
+                )
+        elif nombre_tool == "deshacer_movimiento_archivo":
+            restaurado = evidencia.get("restaurado") or evidencia.get("origen")
+            destino_prev = evidencia.get("destino")
+            recibo_id = evidencia.get("recibo_id") or args_dict.get("recibo_id")
+            recibo_norm = str(recibo_id) if recibo_id is not None else None
+            destino_norm = str(destino_prev) if destino_prev is not None else None
+            if restaurado:
+                with self._lock:
+                    estado = self._estados[canal]
+                    estado.objetos_sesion[:] = [
+                        o for o in estado.objetos_sesion
+                        if not (
+                            (recibo_norm is not None and o.recibo_id == recibo_norm)
+                            or (destino_norm is not None and o.ruta == destino_norm)
+                        )
+                    ]
+                self.registrar_objeto_sesion(
+                    canal,
+                    "archivo",
+                    PurePath(str(restaurado)).name,
+                    ruta=str(restaurado),
+                    recibo_id=recibo_norm,
+                    tool=nombre_tool,
+                    timestamp=ahora,
+                )
 
     def _procesar_entidad_cancion(self, origen: str, resultado_msg: str, ahora: float) -> None:
         prefijo = "Actualmente está sonando:"
@@ -816,6 +1009,8 @@ class GestorEstadoConversacional:
                 elif comando == "cerrar_aplicacion" and res_norm.ok:
                     self.limpiar_entidad(canal, "aplicacion")
 
+            self._registrar_objetos_desde_resultado(canal, comando, args_copia, res_norm, ahora)
+
             res_snap = _congelar_valor(res_norm, estricto=False)
             categoria = clasificar_categoria_accion(
                 comando,
@@ -837,6 +1032,7 @@ class GestorEstadoConversacional:
         nombre_tool: str,
         resultado: Any,
         *,
+        args: Optional[Mapping[str, Any]] = None,
         timestamp: Optional[float] = None,
     ) -> None:
         ahora = time.monotonic() if timestamp is None else float(timestamp)
@@ -849,6 +1045,9 @@ class GestorEstadoConversacional:
                 self.fijar_ultimo_resultado(canal, resultado, timestamp=ahora)
             if nombre_tool == "info_cancion":
                 self._procesar_entidad_cancion(canal, str(resultado), ahora)
+            res_norm = resultado if isinstance(resultado, Resultado) else normalizar_resultado(resultado, nombre_tool)
+            args_dict = args if isinstance(args, Mapping) else {}
+            self._registrar_objetos_desde_resultado(canal, nombre_tool, args_dict, res_norm, ahora)
 
     def fijar_confirmacion(
         self,
@@ -1097,6 +1296,7 @@ class GestorEstadoConversacional:
             estado.ultimo_resultado = None
             estado.ultimo_resultado_raw = None
             estado.entidades_activas.clear()
+            estado.objetos_sesion.clear()
             if incluir_confirmacion:
                 estado.confirmacion = None
                 estado.confirmacion_legacy = None
