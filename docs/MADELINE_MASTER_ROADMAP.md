@@ -1,9 +1,9 @@
 # MADELINE MASTER ROADMAP
 
 **Estado del documento:** Referencia oficial y permanente de desarrollo  
-**Rama y commit base del repositorio:** `main` @ `67f3ca9babb981640e87cda891ce136bb3ada8ce` (sincronizada con `origin/main`; incluye cierre de `U-4.3C` en `1e9422bf3dc8506945361d9f638320ae8a52ffaf` y documentación en `67f3ca9babb981640e87cda891ce136bb3ada8ce`; cambios locales de cierre de `U-4.4`, `U-4.5`, `U-4.6` y `F-01`/`F-02` pendientes de commit/push)
-**Etapa actual:** `Stage 4 — Núcleo cognitivo` (**cierre técnico local completado** con `U-4.1`–`U-4.3C` publicadas en `origin/main`, `U-4.4`–`U-4.6` y `F-01`/`F-02` cerrados y auditados localmente con `740/740 OK` en `bwrap`; compuerta previa a Stage 5 satisfecha; pendiente únicamente de commit/push)
-**Siguiente unidad prevista:** `Stage 5 — Sistema agéntico` (descomposición en unidades concretas tras autorizar y publicar el cierre de Stage 4)
+**Rama y commit base del repositorio:** `main` @ `9819dae6b9d626a41466323269e08fe56c985509` (Stage 4 cerrado y publicado en `origin/main`; `U-5.1` completada localmente con `767/767 OK` en `bwrap`, auditoría `RESUELTO` y E2E real `3/3 OK`, lista para publicación en `origin/main`)
+**Etapa actual:** `Stage 5 — Sistema agéntico` (`U-5.1` cerrada y validada E2E localmente; lista para publicación en `origin/main`; Stage 4 cerrado y publicado en `origin/main` @ `9819dae6b9d626a41466323269e08fe56c985509`)
+**Siguiente unidad prevista:** `Stage 5 — U-5.2`
 
 ---
 
@@ -224,7 +224,7 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 
 ## 4. Ampliación Conceptual del Roadmap (Stages 5 a 9)
 
-> Las etapas siguientes constituyen la ampliación conceptual aprobada posterior a Stage 4. Su descomposición en unidades concretas se definirá al acercarse cada etapa, manteniendo el control de alcance y sin implementarse antes de cerrar Stage 4.
+> Stage 5 ya cuenta con su descomposición oficial en unidades (`U-5.1`–`U-5.5`). Las etapas 6 a 9 conservan su descomposición conceptual aprobada, que se detallará en unidades concretas al acercarse cada etapa.
 
 ### Stage 5 — Sistema agéntico
 - Comprensión de objetivos expresados en lenguaje natural.
@@ -236,6 +236,18 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - Replanificación y corrección ante fallos parciales.
 - Finalización verificable con evidencia real (nunca éxito asumido).
 - **Dirección tecnológica a evaluar en Stage 5:** se evaluará migrar el cerebro agéntico y la visión a **Gemini API** (Tier 1 ya configurado por el usuario), manteniendo **Groq Whisper** para STT y **`server/services/tts.py`** para TTS (con Ollama local CPU-only como opción explícita).
+
+#### Descomposición oficial de Stage 5 (`U-5.1`–`U-5.5`)
+
+| Unidad | Descripción | Estado |
+|---|---|---|
+| `U-5.1` | Proveedor `GeminiProvider` (texto, visión nativa y base para tool calling, con perfiles `FAST`, `AGENT` y `VISION`, manteniendo Groq Whisper para STT, `server/services/tts.py` para TTS y Ollama solo explícito CPU-only sin fallback automático). | Cerrada y validada E2E localmente (`767/767 OK` en `bwrap`, `27` pruebas en `tests/test_services_gemini.py`, auditorías independientes `RESUELTO`; sonda E2E real `3/3 OK`, `0` reintentos: `FAST` `gemini-3.5-flash-lite` `1543.9 ms`, `AGENT` `gemini-helium` `1511.2 ms` con `thinkingConfig: LOW` + `functionCall`, `VISION` `gemini-3.5-flash-lite` `1576.3 ms`; lista para commit/push) |
+| `U-5.2` | Catálogo formal de herramientas, contratos tipados, permisos (`F-01`) y primeras herramientas útiles de PC (archivos/descargas recientes, apertura segura, estado del sistema). | Pendiente |
+| `U-5.3` | Planificador y bucle agéntico acotado (tope de pasos/tokens/tiempo, evaluación objetiva de `Resultado`, replanificación, separación `respuesta_voz` vs. `detalle` y freno ante `ResourceManager` en modo `JUEGO`). | Pendiente |
+| `U-5.4` | Integración de `ytm-rs` (control completo de música por ánimo, artista, género, tema o playlist vía MPRIS + API local/IPC). | Pendiente |
+| `U-5.5` | Integración E2E de Stage 5 y cierre documental. | Pendiente |
+
+> **Nota técnica para `U-5.3`:** verificar preservación de `thoughtSignature` en el bucle multi-turno con `functionCall`/`functionResponse`.
 
 ### Stage 6 — Control del entorno
 - Automatización real del navegador (motor dedicado y sesión controlada, más allá de scraping HTTP y apertura de pestañas).
