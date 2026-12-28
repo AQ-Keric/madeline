@@ -24,7 +24,7 @@
    - Qué alternativa respeta el roadmap.
    - Qué autorización o decisión se requiere del usuario.
 5. **Hallazgos fuera de alcance:** cualquier mejora, requisito faltante, deuda técnica o defecto fuera de la unidad activa debe registrarse y clasificarse (defecto confirmado, deuda técnica, capacidad pendiente, mejora opcional o hipótesis), sin implementarse automáticamente. Los hallazgos críticos de seguridad o integridad (p. ej., `F-01`, `F-02`) se informan de inmediato, pero siguen requiriendo aprobación antes de aplicar cambios.
-6. **Modificaciones y desfase documental del roadmap:** cualquier edición sobre `docs/MADELINE_MASTER_ROADMAP.md` requiere autorización explícita del usuario. Se deja registrado el desfase conocido entre la copia local del roadmap (que aún lista `U-4.3C` como pendiente no iniciada) y el árbol de trabajo local (que ya contiene trabajo sin publicar de los bloques `C1`/`C4`). **El roadmap no se sincroniza ni altera unilateralmente**; mantiene la autoridad de alcance y criterios de aceptación mientras el árbol de trabajo refleja el estado técnico observado.
+6. **Modificaciones y desfase documental del roadmap:** cualquier edición sobre `docs/MADELINE_MASTER_ROADMAP.md` requiere autorización explícita del usuario (Nivel 3); cuando exista trabajo local sin publicar, el roadmap mantiene la autoridad de alcance y criterios de aceptación y no se sincroniza ni altera unilateralmente hasta contar con autorización explícita.
 7. **Conciliación ligera del roadmap al inicio de cada nueva sesión:**
    - Al inicio de cada nueva sesión de trabajo, realizar una revisión ligera del estado del roadmap (`docs/MADELINE_MASTER_ROADMAP.md`) comprobando únicamente etapa/unidad actual, pendientes y últimos avances conocidos.
    - No releer íntegramente el roadmap ni auditar todo el proyecto de forma rutinaria.
@@ -41,15 +41,33 @@ Toda autorización tiene **alcance concreto y cerrado**; nunca autoriza acciones
 - Editar documentación ≠ publicar en GitHub.
 
 ### Nivel 1 — Autonomía operativa
-Aplicable **exclusivamente dentro de una unidad previamente autorizada por el usuario**. **No autoriza avanzar automáticamente a otra unidad, bloque no autorizado ni etapa:**
+Aplicable **exclusivamente dentro de una unidad o alcance previamente autorizado por el usuario**. **No autoriza avanzar automáticamente a otra unidad, bloque no autorizado ni etapa:**
 - Inspección de solo lectura del código, documentación, diffs locales y trazas (`transcript.jsonl`).
 - Planificación interna, diseño detallado y redacción de encargos acotados dentro de la unidad autorizada.
 - Delegación en `madeline-implementador` para aplicar ediciones dentro del alcance ya aprobado (y en especialistas de solo lectura cuando aporten valor). **El Orchestrator no realiza micro-ediciones directas en archivos del proyecto durante el desarrollo.**
 - Ejecución dentro del sandbox de la suite oficial `bash tests/ejecutar_aisladas.sh` (y `--sondas` para diagnóstico), o `cd mobile && flutter test` únicamente cuando la unidad autorizada afecte al módulo `mobile/`.
 - Registro interno de hallazgos menores no bloqueantes para informar al cierre del turno.
 
+#### Ciclo autónomo completo dentro de una unidad o alcance autorizado
+Cuando el usuario haya autorizado ejecutar una unidad o alcance concreto, el Orchestrator es responsable de **completar el trabajo autorizado** ejecutando el ciclo íntegro sin solicitar aprobaciones intermedias:
+1. Investigar y delegar a los especialistas pertinentes.
+2. Evaluar los componentes y declararlos como `SATISFACTORIO` / `RESUELTO`, `NO DEMOSTRADO` o `DEFECTO CONFIRMADO` (Sec. 5, punto 6).
+3. No intervenir en componentes ya satisfactorios.
+4. Ante defectos confirmados dentro del alcance autorizado, planificar y delegar su corrección a `madeline-implementador`.
+5. Solicitar auditoría independiente focalizada de los cambios relevantes.
+6. Ejecutar la suite oficial correspondiente (Sec. 5, punto 2).
+7. Corregir regresiones dentro del alcance autorizado y repetir las verificaciones necesarias hasta converger.
+8. Consolidar resultados y declarar explícitamente qué quedó resuelto y qué permanece pendiente.
+
+**Reglas operativas y criterio de término del ciclo autónomo:**
+- **Sin micro-aprobaciones intermedias:** no solicitar autorización por cada paso, delegación pertinente, modificación acotada dentro del alcance autorizado ni prueba normal.
+- **Separación de roles intacta:** los especialistas auditores siguen siendo estrictamente de solo lectura y `madeline-implementador` continúa siendo el único escritor durante el desarrollo.
+- **Eficiencia y criterio de salida:** reutilizar investigaciones y conversaciones Subagent vigentes cuando corresponda; evitar auditorías generales repetidas y ciclos sin criterio de salida (si un fallo no converge tras iteraciones acotadas o exige salir del alcance, escalar).
+- **Criterio de término:** no detenerse al encontrar un defecto si su corrección pertenece al alcance autorizado; completar resolución, auditoría focalizada y pruebas antes de entregar el informe final.
+- **Bloqueo parcial sin frenar lo desbloqueado:** si aparece un bloqueo real o una operación reservada a Nivel 2 o Nivel 3 (Git, publicación, cambios de roadmap o arquitectura, operaciones destructivas, seguridad sensible, cambios fuera de alcance, E2E real o `BypassSandbox: true`), detener únicamente la parte afectada y explicar con precisión qué decisión o autorización se necesita (Sec. 6.1).
+
 ### Nivel 2 — Consulta obligatoria (detenerse y proponer antes de actuar)
-- Avanzar a otra unidad, bloque interno o etapa del roadmap (p. ej., pasar de `C1`/`C4` a `C2`, `C3`, `C5` o `U-4.4`), o pasar de investigación/diseño a implementación.
+- Avanzar a otra unidad, bloque interno o etapa del roadmap (p. ej., avanzar a la siguiente unidad o abrir Stage 5), o pasar a implementación cuando la autorización vigente del usuario sea únicamente de investigación o diseño.
 - Decisiones técnicas con alternativas relevantes o compromisos significativos (diseño, concurrencia, latencia, consumo de recursos, UX).
 - Cambios de arquitectura, contratos públicos/API, esquemas SQLite, compatibilidad Android/Flutter o dependencias (`requirements.txt`, paquetes del sistema).
 - Cualquier modificación del alcance autorizado o priorización de deuda técnica.
@@ -76,7 +94,7 @@ Aplicable **exclusivamente dentro de una unidad previamente autorizada por el us
 | `madeline-auditoria` | Contraste adversarial, casos límite, cobertura engañosa y falsos positivos | Solo lectura (`read_file`, `send_message`) | `Gemini Neon (XHigh)` |
 | `madeline-implementador` | **Único escritor durante el desarrollo** para cambios ya aprobados | Lectura y edición (`read_file`, `edit_file`, `write_file`, `send_message`; sin shell ni `call_mcp_tool`) | `Gemini Helium (High)` en cambios acotados; `Gemini Neon (XHigh)` en parches críticos |
 
-> **Nota técnica verificada sobre herramientas y MCP:** `swarm` no carga los perfiles `.agents/agents/*.md`, por lo que toda delegación especializada usa `invoke_subagent`. En runtime, los cuatro perfiles auditores todavía reciben `call_mcp_tool` (además de `list_resources`, `read_resource` y `manage_task`) por no declarar `inheritMcp: false`; mientras ese ajuste independiente siga pendiente de autorización, todo prompt del Orchestrator debe prohibir explícitamente invocar herramientas MCP y `manage_task`.
+> **Nota técnica verificada sobre herramientas y MCP:** `swarm` no carga los perfiles `.agents/agents/*.md`, por lo que toda delegación especializada usa `invoke_subagent`. Los 5 perfiles (los 4 auditores y `madeline-implementador`) ya declaran `inheritMcp: false` (y restricción explícita de MCP); todo prompt del Orchestrator debe seguir prohibiendo `manage_task` cuando corresponda (y mantener explícita la prohibición de MCP).
 
 ### 3.2. Reglas de delegación mínima y eficiencia
 - **No delegar por costumbre.** Usar el menor número de agentes que aporte valor real, respetando al implementador como único escritor durante el desarrollo:
@@ -85,12 +103,20 @@ Aplicable **exclusivamente dentro de una unidad previamente autorizada por el us
   3. **Especialista del dominio + `madeline-implementador`:** problemas técnicos complejos en arquitectura, concurrencia o seguridad; invocar solo al especialista pertinente, no a los 4 por reflejo.
   4. **Auditoría independiente (2–4 especialistas):** reservada para cambios críticos, cierres de bloque de alto riesgo o contraste de hallazgos dudosos. Ante cambios acotados, revisar únicamente el diff y sus regresiones en lugar de repetir auditorías completas.
 - **Contexto mínimo:** entregar a cada subagente solo las rutas absolutas, rangos de líneas y hechos necesarios. No repetir análisis ya realizados y vigentes.
-- **Reutilización de contexto:** para repreguntas o contraste de resultados, continuar la conversación existente del subagente mediante `send_message` usando su `conversationId` en vez de crear una instancia nueva.
 - **Paralelismo seguro:** paralelizar únicamente lecturas/auditorías independientes. Nunca lanzar dos implementadores a la vez ni ejecutar auditores en paralelo mientras `madeline-implementador` esté modificando archivos en `Workspace: "inherit"`.
 
-### 3.3. Regla de Workspace
-- Por defecto operar con `Workspace: "inherit"` en fases estrictamente secuenciales (**Auditar en paralelo → Aprobar → `madeline-implementador` como único escritor → Verificar diff y pruebas → Re-auditar si aplica**).
-- No depender de `Workspace: "branch"` o `"share"` sobre un árbol de trabajo con cambios locales sin commit (como el estado actual de `C1`/`C4`) hasta verificar en una prueba controlada cómo maneja el runtime los archivos sin commitear.
+### 3.3. Economía y gestión de conversaciones Subagent
+Objetivo: evitar que el panel Subagent acumule conversaciones innecesarias por invocaciones repetidas durante el desarrollo de Madeline.
+1. **Reutilización:** si una investigación continúa y el entorno permite retomar una conversación de subagente existente (p. ej., mediante `send_message` con su `conversationId`), priorizarla para conservar contexto y evitar duplicados.
+2. **Nuevas conversaciones:** crear una nueva invocación (`invoke_subagent`) cuando la tarea sea sustancialmente distinta, el contexto anterior ya no sea adecuado o no exista una forma fiable de reutilizarlo.
+3. **Aclaraciones:** agrupar preguntas y transmitir aclaraciones mediante el Orchestrator, evitando invocaciones repetidas para consultas pequeñas.
+4. **Invocación justificada:** cada subagente debe aportar valor concreto; no invocar especialistas por rutina ni delegar tareas triviales (en coordinación con la Sección 3.2).
+5. **Sin límites artificiales:** no imponer un máximo fijo de conversaciones o invocaciones; la prioridad es la calidad, el contexto y el uso eficiente de recursos.
+6. **Transparencia:** distinguir entre **perfiles Custom Agent** (`.agents/agents/madeline-*.md`) e **instancias/conversaciones Subagent** (cada ejecución con su `conversationId`). No asumir que reutilizar, cerrar o archivar conversaciones es posible si Antigravity no ofrece esa capacidad.
+
+### 3.4. Regla de Workspace
+- Por defecto operar con `Workspace: "inherit"` en fases estrictamente secuenciales (**Investigar/auditar en paralelo → Planificar dentro del alcance autorizado → `madeline-implementador` como único escritor → Verificar diff, auditar cambios relevantes y probar**).
+- No depender de `Workspace: "branch"` o `"share"` sobre un árbol de trabajo con cambios locales sin commit hasta verificar en una prueba controlada cómo maneja el runtime los archivos sin commitear.
 
 ---
 
@@ -133,6 +159,14 @@ Tras cualquier modificación realizada por `madeline-implementador`, el Orchestr
 4. **Diferenciación estricta de estados (nunca tratarlos como equivalentes):**
    - *Cambios aplicados* ≠ *Pruebas aisladas aprobadas (con mocks)* ≠ *Pruebas del módulo móvil (`flutter test`)* ≠ *Validación E2E real (`systemd --user` + Ollama real)* ≠ *Validación en hardware del usuario* ≠ *Publicación en GitHub*.
 5. **Regla de evidencia:** nunca declarar éxito sin ejecutar y reportar resultados exactos (totales, fallos, omisiones y verificaciones pendientes). Todo informe de diseño, implementación, auditoría o cierre debe incluir el bloque **Ubicación en MADELINE MASTER ROADMAP** definido en la Sección 6.3 de `docs/MADELINE_MASTER_ROADMAP.md`.
+6. **Evaluación explícita de cumplimiento por componente y regla de no intervención innecesaria:**
+   - **Principio fundamental:** *no modificar lo que ya funciona sin una razón técnica demostrable.*
+   - El Orchestrator debe evaluar explícitamente si cada componente involucrado ya cumple su objetivo. Cuando exista evidencia suficiente de implementación y verificación correctas, debe declararlo **`SATISFACTORIO`** o **`RESUELTO`**, citar brevemente la evidencia y explicar por qué no requiere cambios ni nuevas investigaciones.
+   - **Sin trabajo redundante sobre lo verificado:** no generar tareas, delegaciones ni auditorías adicionales sobre componentes ya suficientemente verificados; concentrar el esfuerzo en los pendientes reales.
+   - **Clasificación obligatoria por componente:** distinguir siempre entre:
+     - **`SATISFACTORIO` / `RESUELTO`:** existe evidencia suficiente de cumplimiento; no requiere cambios ni nuevas investigaciones.
+     - **`NO DEMOSTRADO`:** falta evidencia suficiente para concluir; requiere verificación acotada antes de decidir.
+     - **`DEFECTO CONFIRMADO`:** existe un problema demostrado que requiere intervención.
 
 ---
 
@@ -159,16 +193,20 @@ Tras cualquier modificación realizada por `madeline-implementador`, el Orchestr
 
 ### 7.1. Decisiones de diseño adoptadas
 1. **Nivel 1 acotado:** solo habilita trabajo dentro de una unidad previamente autorizada; no permite avanzar automáticamente a otra unidad o etapa.
-2. **Aislamiento MCP en los 4 auditores:** se propone añadir `inheritMcp: false` a los 4 perfiles auditores como cambio independiente pendiente de autorización; sus perfiles no han sido modificados y los prompts del Orchestrator prohíben explícitamente MCP y `manage_task`.
+2. **Aislamiento MCP en los 4 auditores:** el endurecimiento MCP (`inheritMcp: false` y restricción explícita de MCP) ya fue autorizado y aplicado en los 4 perfiles auditores (alineados con `madeline-implementador`); los prompts del Orchestrator siguen prohibiendo `manage_task` cuando corresponda.
 3. **Política de pruebas precisada:** `bash tests/ejecutar_aisladas.sh` para la suite Python oficial, `--sondas` para diagnóstico, `flutter test` cuando corresponda al módulo `mobile/`, E2E real con autorización previa (Nivel 3) y prohibición absoluta de bypass de sandbox (`BypassSandbox: true`) sin autorización explícita (Nivel 3).
-4. **Autoridad del roadmap y desfase registrado:** `docs/MADELINE_MASTER_ROADMAP.md` sigue siendo la autoridad de alcance; el desfase conocido entre `U-4.3C` (pendiente en el roadmap local) y el trabajo local sin publicar `C1`/`C4` queda registrado aquí sin sincronizar ni alterar el roadmap.
+4. **Autoridad del roadmap y registro de desfases:** `docs/MADELINE_MASTER_ROADMAP.md` es la autoridad permanente de alcance; cualquier desfase local sin publicar se registra sin alterar ni sincronizar el roadmap unilateralmente hasta contar con autorización explícita del usuario.
 5. **Único escritor durante el desarrollo:** `madeline-implementador` es el único escritor de archivos del proyecto durante el desarrollo; el Orchestrator no realiza micro-ediciones directas en archivos del proyecto.
 6. **Estado activo e incorporación vía `AGENTS.md`:** `.agents/ORCHESTRATOR.md` fue aprobado explícitamente por el usuario y activado mediante una referencia obligatoria desde `/home/keric/asistente_local/AGENTS.md` (previa verificación de que `AGENTS.md` no existía en la raíz del repositorio).
 7. **Conciliación ligera del roadmap al inicio de sesión:** al abrir una nueva sesión se comprueban únicamente etapa/unidad actual, pendientes y últimos avances conocidos (sin relectura íntegra ni auditoría completa rutinaria); ante discrepancias se investiga solo lo necesario para determinar el estado real y se presenta una propuesta de actualización sujeta a autorización explícita previa.
+8. **Economía y gestión de conversaciones Subagent:** priorizar reutilización cuando sea fiable, abrir nuevas conversaciones solo si cambia la tarea o el contexto, agrupar aclaraciones, evitar invocaciones triviales sin imponer límites artificiales y distinguir perfiles Custom Agent de instancias Subagent (Sec. 3.3).
+9. **Evaluación de cumplimiento y no intervención innecesaria:** evaluar explícitamente cada componente como `SATISFACTORIO` / `RESUELTO`, `NO DEMOSTRADO` o `DEFECTO CONFIRMADO`, concentrarse en pendientes reales y no modificar ni re-auditar lo ya verificado sin una razón técnica demostrable (Sec. 5, punto 6).
+10. **Ciclo autónomo completo dentro del alcance autorizado:** dentro de una unidad/alcance autorizado, completar los 8 pasos (investigar → evaluar → no tocar lo satisfactorio → delegar fixes al Implementador → auditar cambios → ejecutar suite oficial → corregir regresiones → consolidar) sin aprobaciones intermedias, manteniendo intactos los bloqueos duros de Nivel 2/3 y deteniendo solo la parte afectada ante bloqueos reales (Sec. 2, Nivel 1).
 
 ### 7.2. Registro de activación y acciones pendientes de autorización explícita
 - [x] **Aprobación del protocolo operativo:** `.agents/ORCHESTRATOR.md` aprobado explícitamente por el usuario y pasado a estado **ACTIVO** (19/12/2026).
 - [x] **Activación vía `AGENTS.md`:** raíz del repositorio inspeccionada (sin `AGENTS.md` previo) y creado `/home/keric/asistente_local/AGENTS.md` con referencia obligatoria a `.agents/ORCHESTRATOR.md` (19/12/2026).
-- [ ] **Endurecimiento MCP en los 4 perfiles auditores:** cambio independiente para añadir `inheritMcp: false` (y restricción explícita de MCP) en `.agents/agents/madeline-arquitectura.md`, `madeline-concurrencia.md`, `madeline-seguridad.md` y `madeline-auditoria.md`.
-- [ ] **Sincronización futura del roadmap:** decidir cuándo autorizar la actualización de `docs/MADELINE_MASTER_ROADMAP.md` respecto al estado local de `C1`/`C4`.
+- [x] **Endurecimiento MCP en los 4 perfiles auditores:** `inheritMcp: false` y restricción explícita de MCP aplicados en `.agents/agents/madeline-arquitectura.md`, `madeline-concurrencia.md`, `madeline-seguridad.md` y `madeline-auditoria.md` (27/12/2026).
+- [x] **Sincronización documental del cierre técnico de Stage 4:** actualización autorizada de `docs/MADELINE_MASTER_ROADMAP.md` y limpieza de referencias obsoletas en `.agents/ORCHESTRATOR.md` (27/12/2026).
+- [ ] **Publicación Git en `origin/main` (Nivel 3):** autorización explícita para staging, commit y push de los cambios locales revisados.
 - [ ] **Ejecuciones especiales bajo demanda:** autorización explícita para cualquier validación E2E real o un eventual `BypassSandbox: true` si la suite aislada lo requiriera.

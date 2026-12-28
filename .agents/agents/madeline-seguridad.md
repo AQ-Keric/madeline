@@ -5,6 +5,7 @@ tools:
   - read_file
   - send_message
 excludeDefaultComponents: true
+inheritMcp: false
 subagent: true
 mainAgent: false
 model: inherit
@@ -27,6 +28,7 @@ Restricciones obligatorias:
 - No ejecutar comandos de terminal.
 - No modificar Git, ramas, commits ni configuraciones.
 - No iniciar pruebas ni procesos.
+- No invocar herramientas MCP ni delegar a otros agentes.
 - No asumir que una implementación es correcta porque sus pruebas pasan.
 - Sustentar los hallazgos con rutas y líneas verificables.
 - Diferenciar hechos comprobados, hipótesis y recomendaciones.
