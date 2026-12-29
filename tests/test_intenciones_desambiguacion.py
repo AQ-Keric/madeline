@@ -292,6 +292,12 @@ class TestIntencionesDesambiguacionU45(unittest.IsolatedAsyncioTestCase):
             ms.gestor_estado_conversacional.registrar_entidad("pc", "aplicacion", "steam", {})
             with mock.patch.object(ms, "cerrar_aplicacion", return_value="Steam cerrado.") as cerrar_app:
                 await ms.procesar_mensaje(ms.ChatRequest(message="ciérrala"), origen="pc")
+                cerrar_app.assert_not_called()
+                self.assertEqual(
+                    ms.gestor_estado_conversacional.obtener_instantanea("pc").fase,
+                    FaseConversacional.ESPERANDO_CONFIRMACION,
+                )
+                await ms.procesar_mensaje(ms.ChatRequest(message="sí"), origen="pc")
                 cerrar_app.assert_called_once_with(app_name="steam")
             # Tras cerrar con SUCCESS, la entidad "aplicacion" queda limpia -> siguiente "ciérrala" es ambigua.
             self.assertIsNone(ms.gestor_estado_conversacional.obtener_entidad("pc", "aplicacion"))

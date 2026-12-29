@@ -778,8 +778,10 @@ class TestU54AeriEscenas(unittest.TestCase):
         )
 
         class _FakeStreamResp:
-            status_code = 200
-            headers = {"content-type": "text/html; charset=utf-8"}
+            def __init__(self, status_code: int, content_type: str, body: str) -> None:
+                self.status_code = status_code
+                self.headers = {"content-type": content_type}
+                self._body = body
 
             def __enter__(self):
                 return self
@@ -787,9 +789,8 @@ class TestU54AeriEscenas(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            @staticmethod
-            def iter_bytes():
-                yield html_youtube.encode("utf-8")
+            def iter_bytes(self):
+                yield self._body.encode("utf-8")
 
         class _FakeHttpxClient:
             def __init__(self, **kwargs):
@@ -803,7 +804,9 @@ class TestU54AeriEscenas(unittest.TestCase):
 
             def stream(self, method: str, url: str, **kwargs):
                 llamadas_http.append({"method": method, "url": url, "kwargs": dict(kwargs)})
-                return _FakeStreamResp()
+                if method == "POST":
+                    return _FakeStreamResp(200, "application/json; charset=utf-8", "{}")
+                return _FakeStreamResp(200, "text/html; charset=utf-8", html_youtube)
 
         res = musica_aeri.buscar_musica_ytm(
             "celeste resurrections",
@@ -822,12 +825,27 @@ class TestU54AeriEscenas(unittest.TestCase):
         self.assertEqual(res[1]["title"], "Celeste Complete OST")
         self.assertEqual(res[1]["url"], "https://music.youtube.com/playlist?list=PL_CELESTE_OST_01")
 
+        # Primero intenta WEB_REMIX (POST music.youtube.com/youtubei/v1/search)
         self.assertIs(llamadas_http[0]["init"]["follow_redirects"], False)
+        self.assertEqual(llamadas_http[1]["method"], "POST")
         self.assertEqual(
             llamadas_http[1]["url"],
+            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+        )
+        self.assertEqual(llamadas_http[1]["kwargs"]["headers"]["Origin"], "https://music.youtube.com")
+        self.assertEqual(
+            llamadas_http[1]["kwargs"]["json"]["context"]["client"]["clientName"],
+            "WEB_REMIX",
+        )
+
+        # Fallback defensivo a GET youtube.com/results cuando WEB_REMIX no entrega resultados
+        self.assertIs(llamadas_http[2]["init"]["follow_redirects"], False)
+        self.assertEqual(llamadas_http[3]["method"], "GET")
+        self.assertEqual(
+            llamadas_http[3]["url"],
             "https://www.youtube.com/results?search_query=celeste%20resurrections",
         )
-        headers = llamadas_http[1]["kwargs"]["headers"]
+        headers = llamadas_http[3]["kwargs"]["headers"]
         self.assertIn("Accept-Language", headers)
         self.assertIn("Mozilla/5.0", headers["User-Agent"])
 
@@ -1463,6 +1481,335 @@ class TestU54AeriEscenas(unittest.TestCase):
             for t in madeline_server.tools_necesarias("¿cuánto espacio queda en el disco?")
         }
         self.assertIn("estado_sistema", nombres_disco)
+
+    def test_web_remix_prioriza_canciones_y_playlists_sobre_lyrics(self):
+        payload_wr = {
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [
+                                            {
+                                                "musicShelfRenderer": {
+                                                    "title": {"runs": [{"text": "Videos"}]},
+                                                    "contents": [
+                                                        {
+                                                            "musicResponsiveListItemRenderer": {
+                                                                "playlistItemData": {"videoId": "FAN_LYRIC11"},
+                                                                "flexColumns": [
+                                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Resurrections (Lyrics Sub Español)"}]}}},
+                                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Fan Channel"}, {"text": " • "}, {"text": "9:39"}]}}},
+                                                                ],
+                                                            }
+                                                        }
+                                                    ],
+                                                }
+                                            },
+                                            {
+                                                "musicCardShelfRenderer": {
+                                                    "header": {"musicCardShelfHeaderBasicRenderer": {"title": {"runs": [{"text": "Top result"}]}}},
+                                                    "title": {"runs": [{"text": "Resurrections"}]},
+                                                    "subtitle": {"runs": [{"text": "Canción"}, {"text": " • "}, {"text": "Lena Raine"}, {"text": " • "}, {"text": "9:39"}]},
+                                                    "onTap": {"watchEndpoint": {"videoId": "OFF_SONG_01"}},
+                                                }
+                                            },
+                                            {
+                                                "musicShelfRenderer": {
+                                                    "title": {"runs": [{"text": "Playlists"}]},
+                                                    "contents": [
+                                                        {
+                                                            "musicResponsiveListItemRenderer": {
+                                                                "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPL_CELESTE_MIX01"}},
+                                                                "flexColumns": [
+                                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Celeste OST Mix"}]}}},
+                                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Playlist"}, {"text": " • "}, {"text": "YouTube Music"}]}}},
+                                                                ],
+                                                            }
+                                                        }
+                                                    ],
+                                                }
+                                            },
+                                            {
+                                                "musicShelfRenderer": {
+                                                    "title": {"runs": [{"text": "Canciones"}]},
+                                                    "contents": [
+                                                        {
+                                                            "musicResponsiveListItemRenderer": {
+                                                                "playlistItemData": {"videoId": "OFF_SONG_01"},
+                                                                "flexColumns": [
+                                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Resurrections"}]}}},
+                                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Lena Raine"}, {"text": " • "}, {"text": "9:39"}]}}},
+                                                                ],
+                                                            }
+                                                        }
+                                                    ],
+                                                }
+                                            },
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+
+        res_cancion = musica_aeri._extraer_resultados_web_remix(payload_wr, 5, tipo="cancion")
+        self.assertEqual(res_cancion[0]["video_id"], "OFF_SONG_01")
+        self.assertEqual(res_cancion[0]["artist"], "Lena Raine")
+        self.assertEqual(res_cancion[0]["url"], "https://music.youtube.com/watch?v=OFF_SONG_01")
+        # Deduplicado y fan/lyrics queda último
+        self.assertEqual([r["video_id"] for r in res_cancion].count("OFF_SONG_01"), 1)
+        self.assertEqual(res_cancion[-1]["video_id"], "FAN_LYRIC11")
+
+        res_playlist = musica_aeri._extraer_resultados_web_remix(payload_wr, 5, tipo="playlist")
+        self.assertEqual(res_playlist[0]["playlist_id"], "VLPL_CELESTE_MIX01")
+        self.assertEqual(res_playlist[0]["url"], "https://music.youtube.com/browse/VLPL_CELESTE_MIX01")
+
+    def test_volumen_aeri_sin_pamixer_stream_y_guarda_router(self):
+        import madeline_server
+        from services import audio
+
+        # El router local NO debe capturar órdenes de volumen que mencionen apps
+        self.assertEqual(madeline_server.router_local("baja el volumen de aeri"), [])
+        self.assertEqual(madeline_server.router_local("sube el volumen de spotify"), [])
+        self.assertEqual(madeline_server.router_local("mutea aeri"), [])
+        self.assertEqual(madeline_server.router_local("silencia discord"), [])
+        # Volumen global sigue funcionando
+        self.assertEqual(
+            madeline_server.router_local("baja el volumen al 30"),
+            [("volumen", {"accion": "setear", "porcentaje": 30})],
+        )
+
+        # tools_necesarias (Groq) descarta ajustar_volumen cuando hay Aeri/musica_aeri + volumen
+        nombres_aeri_vol = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("baja el volumen de aeri")
+        }
+        self.assertIn("control_aeri", nombres_aeri_vol)
+        self.assertNotIn("ajustar_volumen", nombres_aeri_vol)
+
+        # services.audio nunca llama pamixer --stream
+        with mock.patch("services.audio.subprocess.run") as mock_run:
+            with mock.patch.object(musica_aeri, "ejecutar_comando_aeri") as mock_aeri:
+                mock_aeri.return_value = musica_aeri.Resultado(
+                    ok=True, mensaje="OK", estado=EstadoResultado.SUCCESS
+                )
+                audio.ajustar_volumen("setear", porcentaje=40, aplicacion="aeri")
+                mock_aeri.assert_called_once_with("set_volume", valor=40)
+            mock_run.assert_not_called()
+
+            res_vlc = audio.ajustar_volumen("bajar", porcentaje=10, aplicacion="vlc")
+            self.assertIn("vlc", res_vlc)
+            mock_run.assert_not_called()
+
+    def test_estado_sistema_incluye_raiz_y_discos_en_agente(self):
+        import madeline_server
+        from core.agente import TOOLS_AGENTICAS
+        from services import system
+
+        self.assertIn("estado_sistema", TOOLS_AGENTICAS)
+        self.assertEqual(
+            madeline_server.router_local("¿cuánto espacio libre queda en el disco?"),
+            [],
+        )
+        self.assertEqual(
+            madeline_server.router_local("estado del sistema y perfil de juego"),
+            [],
+        )
+
+        uso_fake = SimpleNamespace(total=120 * 1024 ** 3, used=77 * 1024 ** 3, free=43 * 1024 ** 3)
+        with mock.patch("services.archivos.obtener_raices_autorizadas", return_value=()):
+            det = system.estado_sistema_detallado(
+                sensores_fn=lambda: {
+                    "ram_usada": 4096, "ram_total": 16384,
+                    "cpu_uso": 12.0, "cpu_temp": 55, "gpu_uso": None, "gpu_temp": None,
+                },
+                disk_usage_fn=lambda _: uso_fake,
+            )
+        self.assertTrue(any(d["ruta"] == "/" for d in det["discos"]))
+
+        with mock.patch.object(
+            madeline_server,
+            "leer_sensores",
+            return_value={
+                "ram_usada": 4096, "ram_total": 16384,
+                "cpu_uso": 10.0, "cpu_temp": 50, "gpu_uso": None, "gpu_temp": None,
+            },
+        ), mock.patch.object(
+            madeline_server,
+            "estado_sistema_detallado",
+            return_value={
+                "sensores": {},
+                "discos": [{"ruta": "/", "libre_gb": 42.5, "total_gb": 120.0, "usado_pct": 64.6}],
+                "recursos": {"perfil_activo": "NORMAL", "en_juego": False},
+            },
+        ):
+            res_est = madeline_server.estado_sistema()
+        self.assertTrue(res_est.ok)
+        self.assertIn("Discos: / con 42,5 gigas libres de 120,0.", res_est.mensaje)
+
+    def test_router_local_cierra_bypass_f01_y_protege_archivos(self):
+        import madeline_server
+
+        madeline_server.memoria_contexto["confirmacion_pendiente"] = None
+        self.assertEqual(
+            madeline_server.router_local("cierra todo"),
+            [("confirmar_accion", {"comando": "cerrar_todo"})],
+        )
+        self.assertEqual(madeline_server.router_local("sí"), [("cerrar_todo", {})])
+
+        madeline_server.memoria_contexto["confirmacion_pendiente"] = None
+        self.assertEqual(
+            madeline_server.router_local("cierra steam y discord"),
+            [("confirmar_accion", {"comando": "cerrar_aplicacion", "apps": ["steam", "discord"]})],
+        )
+        self.assertEqual(
+            madeline_server.router_local("sí"),
+            [("cerrar_aplicacion", {"apps": ["steam", "discord"]})],
+        )
+
+        # Ejecutar confirmar_accion y cerrar_aplicacion multi-app
+        msg_conf = madeline_server.ejecutar_comando_local(
+            "confirmar_accion",
+            {"comando": "cerrar_aplicacion", "apps": ["steam", "discord"]},
+        )
+        self.assertIn("steam, discord", msg_conf)
+        with mock.patch.object(
+            madeline_server,
+            "cerrar_aplicacion",
+            side_effect=lambda app_name: f"Cerrada {app_name}",
+        ) as mock_cerrar:
+            res_multi = madeline_server.ejecutar_comando_local(
+                "cerrar_aplicacion",
+                {"apps": ["steam", "discord"]},
+            )
+        self.assertTrue(res_multi.ok)
+        self.assertEqual(res_multi.evidencia["cerradas"], ["steam", "discord"])
+        self.assertEqual(mock_cerrar.call_count, 2)
+
+        # Frases de archivos no disparan abrir_aplicacion / mover_ventana / cambiar_escritorio
+        self.assertEqual(madeline_server.router_local("abre el último pdf"), [])
+        self.assertEqual(madeline_server.router_local("mueve el archivo pdf"), [])
+        self.assertEqual(madeline_server.router_local("abre archivos recientes"), [])
+        # Pero abrir el explorador o mover ventana explícita sí funcionan
+        self.assertEqual(
+            madeline_server.router_local("abre el explorador de archivos"),
+            [("abrir_aplicacion", {"app_name": "explorador de archivos"})],
+        )
+        # Palabras protegidas no se corrompen
+        for palabra in ("archivo", "archivos", "minecraft", "disco", "discos", "escena", "aeri"):
+            self.assertEqual(madeline_server.normalizar_terminos(palabra), palabra)
+
+        # Conflicto "abre steam y cierra steam" no deja confirmacion_pendiente colgada
+        from core.conversacion import FaseConversacional
+
+        madeline_server.gestor_estado_conversacional.reiniciar_todo()
+        with mock.patch.object(madeline_server, "procesar_salida_de_voz", mock.AsyncMock(return_value=None)):
+            asyncio.run(
+                madeline_server.procesar_mensaje(
+                    madeline_server.ChatRequest(message="abre steam y cierra steam"),
+                    origen="pc",
+                )
+            )
+        self.assertIsNone(madeline_server.memoria_contexto["confirmacion_pendiente"])
+        self.assertEqual(
+            madeline_server.gestor_estado_conversacional.obtener_instantanea("pc").fase,
+            FaseConversacional.ESPERANDO_DESAMBIGUACION,
+        )
+        madeline_server.gestor_estado_conversacional.reiniciar_todo()
+
+    def test_catalogo_estable_gemini_35_tools_y_routing_fast_vs_agent(self):
+        import madeline_server
+        from core.agente import requiere_modo_agente
+        from services.llm import LLMToolDefinition
+
+        cat = madeline_server.catalogo_unificado_gemini()
+        nombres = [t["function"]["name"] for t in cat]
+        self.assertEqual(len(cat), 35)
+        self.assertEqual(nombres, sorted(nombres))
+        self.assertNotIn("abrir_radio_musica", nombres)
+        self.assertNotIn("control_multimedia", nombres)
+
+        # Schema acotado en CatalogoTools sin mutar ms.tools (28 tools)
+        self.assertEqual(len(madeline_server.tools), 28)
+        spec_vol = next(t for t in cat if t["function"]["name"] == "ajustar_volumen")
+        self.assertNotIn("aplicacion", spec_vol["function"]["parameters"]["properties"])
+        orig_vol = next(t for t in madeline_server.tools if t["function"]["name"] == "ajustar_volumen")
+        self.assertIn("aplicacion", orig_vol["function"]["parameters"]["properties"])
+
+        # resolver_tools_para_proveedor
+        prov_gemini = SimpleNamespace(nombre="gemini")
+        prov_groq = SimpleNamespace(nombre="groq")
+        self.assertEqual(
+            len(madeline_server.resolver_tools_para_proveedor(prov_gemini, "pon música de celeste")),
+            35,
+        )
+        self.assertEqual(
+            madeline_server.resolver_tools_para_proveedor(prov_gemini, "¿qué es flutter?"),
+            [],
+        )
+        self.assertEqual(
+            [
+                t["function"]["name"]
+                for t in madeline_server.resolver_tools_para_proveedor(prov_gemini, "no abras steam")
+            ],
+            ["buscar_en_web"],
+        )
+        self.assertLess(
+            len(madeline_server.resolver_tools_para_proveedor(prov_groq, "pon música de celeste")),
+            35,
+        )
+
+        # FAST vs AGENT con catálogo completo
+        defs_cat = [
+            LLMToolDefinition(
+                nombre=t["function"]["name"],
+                descripcion=t["function"].get("description", ""),
+                parametros=t["function"].get("parameters", {}),
+            )
+            for t in cat
+        ]
+        # Turno simple (solo clima / charla) con catálogo completo -> FAST
+        self.assertFalse(
+            requiere_modo_agente(
+                "¿qué tiempo hará mañana en santiago?",
+                defs_cat,
+                catalogo_completo=True,
+                tools_tema=madeline_server.tools_necesarias("¿qué tiempo hará mañana en santiago?"),
+            )
+        )
+        # Turno con tema agéntico -> AGENT
+        self.assertTrue(
+            requiere_modo_agente(
+                "busca mi pdf de redes",
+                defs_cat,
+                catalogo_completo=True,
+                tools_tema=madeline_server.tools_necesarias("busca mi pdf de redes"),
+            )
+        )
+        # Turno con palabra "más reciente" / "último" -> AGENT
+        self.assertTrue(
+            requiere_modo_agente(
+                "dime el más reciente",
+                defs_cat,
+                catalogo_completo=True,
+                tools_tema=[],
+            )
+        )
+        # Turno compuesto -> AGENT
+        self.assertTrue(
+            requiere_modo_agente(
+                "consulta el clima y luego dime qué hago",
+                defs_cat,
+                catalogo_completo=True,
+                tools_tema=[],
+            )
+        )
 
 
 if __name__ == "__main__":

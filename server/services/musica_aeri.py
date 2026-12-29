@@ -50,6 +50,25 @@ _PATRON_PLAYLIST_ID = re.compile(
     r"^(?:(?:VL|PL|OLAK|RD)[A-Za-z0-9_-]{10,64}|[A-Za-z0-9_-]{2,64})$"
 )
 _MAX_BYTES_RESPUESTA_YTM: int = 2 * 1024 * 1024
+_URL_YTM_SEARCH: str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+_YTM_CLIENT_VERSION: str = "1.20241201.01.00"
+_PARAMS_YTM_CANCIONES: str = "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
+_PATRON_DURACION_YTM = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+_PATRON_CONTEO_YTM = re.compile(
+    r"^[\d.,]+\s*(?:k|m|b)?\s*(?:reproducciones|vistas|views|canciones|songs|oyentes|listeners)$",
+    re.IGNORECASE,
+)
+_ETIQUETAS_TIPO_YTM: frozenset[str] = frozenset({
+    "cancion", "canción", "song", "video", "album", "álbum",
+    "playlist", "lista", "lista de reproduccion", "lista de reproducción",
+    "artista", "artist", "ep", "sencillo", "single",
+})
+_PALABRAS_FAN_LYRICS: tuple[str, ...] = (
+    "lyrics", "lyric", "letra", "sub español", "sub. español",
+    "sub espanol", "sub. espanol", "traducida", "fan made",
+    "karaoke", "nightcore", "slowed", "8d",
+)
+_PREFIJOS_BROWSE_VALIDOS: tuple[str, ...] = ("VL", "PL", "OLAK", "MPREb_")
 
 COMANDOS_AERI_SOPORTADOS: frozenset[str] = frozenset({
     "toggle",
@@ -905,6 +924,393 @@ def _podar_resultados_json_ytm(data: Any, max_items: int) -> list[dict[str, Any]
     return podados
 
 
+def _texto_runs_ytm(obj: Any) -> str:
+    """Concatena runs[].text o devuelve simpleText de un nodo InnerTube."""
+    if not isinstance(obj, Mapping):
+        return ""
+    simple = obj.get("simpleText")
+    if isinstance(simple, str):
+        return simple.strip()
+    runs = obj.get("runs")
+    if isinstance(runs, list):
+        return "".join(str(r.get("text") or "") for r in runs if isinstance(r, Mapping)).strip()
+    return ""
+
+
+def _clasificar_estante_ytm(titulo: str, *, es_card: bool = False) -> str:
+    low = (titulo or "").strip().lower()
+    if any(k in low for k in ("canciones", "songs", "canción", "song")):
+        return "song"
+    if any(k in low for k in ("playlists", "listas", "playlist", "lista")):
+        return "playlist"
+    if any(k in low for k in ("álbumes", "albumes", "albums", "álbum", "album")):
+        return "album"
+    if "video" in low:
+        return "video"
+    if es_card or "top result" in low or "resultado principal" in low:
+        return "top"
+    return "otro"
+
+
+def _clasificar_por_subtitulo_ytm(subtitulo_texto: str, cat_estante: str) -> str:
+    if cat_estante in ("song", "playlist", "album", "video"):
+        return cat_estante
+    low = (subtitulo_texto or "").strip().lower()
+    if any(k in low for k in ("canción", "cancion", "song")):
+        return "song"
+    if any(k in low for k in ("playlist", "lista")):
+        return "playlist"
+    if any(k in low for k in ("álbum", "album")):
+        return "album"
+    if "video" in low:
+        return "video"
+    return cat_estante
+
+
+def _extraer_artista_runs_ytm(obj: Any) -> str:
+    """Extrae el artista desde flexColumns[1] o subtitle.runs omitiendo ruido."""
+    if not isinstance(obj, Mapping):
+        return ""
+    runs = obj.get("runs")
+    if not isinstance(runs, list):
+        return ""
+    partes: list[str] = []
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        txt = str(run.get("text") or "").strip()
+        if not txt:
+            continue
+        if txt in ("•", "·", "|", "-", ","):
+            if partes:
+                break
+            continue
+        low = txt.lower()
+        if low in _ETIQUETAS_TIPO_YTM:
+            continue
+        if _PATRON_DURACION_YTM.fullmatch(txt):
+            continue
+        if _PATRON_CONTEO_YTM.fullmatch(low):
+            continue
+        partes.append(txt)
+    artista = " ".join(partes)
+    artista = re.sub(r"\s*&\s*", " & ", artista)
+    artista = re.sub(r"\s*,\s*", ", ", artista)
+    artista = re.sub(r"\s{2,}", " ", artista).strip(" •·|-")
+    return artista[:80]
+
+
+def _extraer_ids_endpoint_ytm(endpoint: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    if not isinstance(endpoint, Mapping):
+        return None, None, None
+    vid: Optional[str] = None
+    pid: Optional[str] = None
+    bid: Optional[str] = None
+
+    watch_ep = endpoint.get("watchEndpoint")
+    if isinstance(watch_ep, Mapping):
+        cand_vid = str(watch_ep.get("videoId") or "").strip()
+        if cand_vid and _PATRON_VIDEO_ID.fullmatch(cand_vid):
+            vid = cand_vid
+        cand_pid = str(watch_ep.get("playlistId") or "").strip()
+        if cand_pid and _PATRON_PLAYLIST_ID.fullmatch(cand_pid):
+            pid = cand_pid
+
+    watch_pl_ep = endpoint.get("watchPlaylistEndpoint")
+    if isinstance(watch_pl_ep, Mapping) and pid is None:
+        cand_pid = str(watch_pl_ep.get("playlistId") or "").strip()
+        if cand_pid and _PATRON_PLAYLIST_ID.fullmatch(cand_pid):
+            pid = cand_pid
+
+    browse_ep = endpoint.get("browseEndpoint")
+    if isinstance(browse_ep, Mapping):
+        cand_bid = str(browse_ep.get("browseId") or "").strip()
+        if cand_bid.startswith(_PREFIJOS_BROWSE_VALIDOS) and _PATRON_PLAYLIST_ID.fullmatch(cand_bid):
+            bid = cand_bid
+
+    return vid, pid, bid
+
+
+def _extraer_item_web_remix(item: Mapping[str, Any], cat_estante: str) -> Optional[dict[str, Any]]:
+    vid: Optional[str] = None
+    pid: Optional[str] = None
+    bid: Optional[str] = None
+
+    pl_item_data = item.get("playlistItemData")
+    if isinstance(pl_item_data, Mapping):
+        cand_vid = str(pl_item_data.get("videoId") or "").strip()
+        if cand_vid and _PATRON_VIDEO_ID.fullmatch(cand_vid):
+            vid = cand_vid
+
+    endpoints: list[Any] = []
+    for ov_key in ("overlay", "thumbnailOverlay"):
+        ov = item.get(ov_key)
+        if isinstance(ov, Mapping):
+            play_btn = (
+                ov.get("musicItemThumbnailOverlayRenderer", {})
+                .get("content", {})
+                .get("musicPlayButtonRenderer", {})
+            )
+            if isinstance(play_btn, Mapping):
+                endpoints.append(play_btn.get("playNavigationEndpoint"))
+
+    endpoints.append(item.get("navigationEndpoint"))
+    endpoints.append(item.get("onTap"))
+
+    titulo = ""
+    subtitulo_obj: Any = None
+    flex_cols = item.get("flexColumns")
+    if isinstance(flex_cols, list) and flex_cols:
+        col0 = flex_cols[0]
+        if isinstance(col0, Mapping):
+            text0 = col0.get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {})
+            if isinstance(text0, Mapping):
+                titulo = _texto_runs_ytm(text0)
+                runs0 = text0.get("runs")
+                if isinstance(runs0, list) and runs0 and isinstance(runs0[0], Mapping):
+                    endpoints.append(runs0[0].get("navigationEndpoint"))
+        if len(flex_cols) > 1 and isinstance(flex_cols[1], Mapping):
+            subtitulo_obj = flex_cols[1].get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {})
+
+    if not titulo:
+        title_node = item.get("title")
+        if isinstance(title_node, Mapping):
+            titulo = _texto_runs_ytm(title_node)
+            runs_t = title_node.get("runs")
+            if isinstance(runs_t, list) and runs_t and isinstance(runs_t[0], Mapping):
+                endpoints.append(runs_t[0].get("navigationEndpoint"))
+
+    if subtitulo_obj is None and isinstance(item.get("subtitle"), Mapping):
+        subtitulo_obj = item.get("subtitle")
+
+    for ep in endpoints:
+        ev, ep_id, eb = _extraer_ids_endpoint_ytm(ep)
+        if vid is None and ev is not None:
+            vid = ev
+        if pid is None and ep_id is not None:
+            pid = ep_id
+        if bid is None and eb is not None:
+            bid = eb
+
+    url: Optional[str] = None
+    if vid is not None:
+        url = f"https://music.youtube.com/watch?v={vid}"
+    elif pid is not None and pid.startswith(("PL", "OLAK", "RD")):
+        url = f"https://music.youtube.com/playlist?list={pid}"
+    elif bid is not None and bid.startswith(("VL", "MPREb_")):
+        url = f"https://music.youtube.com/browse/{bid}"
+    elif bid is not None and bid.startswith(("PL", "OLAK")):
+        url = f"https://music.youtube.com/playlist?list={bid}"
+        if pid is None:
+            pid = bid
+    elif pid is not None and _PATRON_PLAYLIST_ID.fullmatch(pid):
+        url = f"https://music.youtube.com/playlist?list={pid}"
+
+    if not url:
+        return None
+    try:
+        url_segura = validar_deeplink_youtube(url)
+    except ValueError:
+        return None
+
+    subtitulo_txt = _texto_runs_ytm(subtitulo_obj)
+    artista = _extraer_artista_runs_ytm(subtitulo_obj)
+    categoria = _clasificar_por_subtitulo_ytm(subtitulo_txt, cat_estante)
+    playlist_id_out = pid or bid
+
+    return {
+        "video_id": vid,
+        "playlist_id": playlist_id_out,
+        "browse_id": bid,
+        "title": titulo.strip()[:120],
+        "artist": artista,
+        "url": url_segura,
+        "categoria": categoria,
+    }
+
+
+def _recolectar_estantes_web_remix(data: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    estantes: list[tuple[str, Mapping[str, Any]]] = []
+    tabs = (
+        data.get("contents", {})
+        .get("tabbedSearchResultsRenderer", {})
+        .get("tabs", [])
+    )
+    if isinstance(tabs, list):
+        for tab in tabs:
+            if not isinstance(tab, Mapping):
+                continue
+            secciones = (
+                tab.get("tabRenderer", {})
+                .get("content", {})
+                .get("sectionListRenderer", {})
+                .get("contents", [])
+            )
+            if not isinstance(secciones, list):
+                continue
+            for sec in secciones:
+                if not isinstance(sec, Mapping):
+                    continue
+                if isinstance(sec.get("musicCardShelfRenderer"), Mapping):
+                    estantes.append(("card", sec["musicCardShelfRenderer"]))
+                if isinstance(sec.get("musicShelfRenderer"), Mapping):
+                    estantes.append(("shelf", sec["musicShelfRenderer"]))
+
+    if estantes:
+        return estantes
+
+    # Búsqueda recursiva acotada si la estructura varía
+    pila: list[tuple[Any, int]] = [(data, 0)]
+    nodos_vistos = 0
+    while pila and nodos_vistos < 4000:
+        actual, prof = pila.pop()
+        nodos_vistos += 1
+        if prof > 12:
+            continue
+        if isinstance(actual, Mapping):
+            if isinstance(actual.get("musicCardShelfRenderer"), Mapping):
+                estantes.append(("card", actual["musicCardShelfRenderer"]))
+            if isinstance(actual.get("musicShelfRenderer"), Mapping):
+                estantes.append(("shelf", actual["musicShelfRenderer"]))
+            for v in actual.values():
+                if isinstance(v, (Mapping, list)):
+                    pila.append((v, prof + 1))
+        elif isinstance(actual, list):
+            for elem in reversed(actual):
+                if isinstance(elem, (Mapping, list)):
+                    pila.append((elem, prof + 1))
+    return estantes
+
+
+def _puntaje_item_web_remix(item: Mapping[str, Any], tipo: str) -> int:
+    cat = str(item.get("categoria") or "otro")
+    vid = item.get("video_id")
+    pid = str(item.get("playlist_id") or "")
+    bid = str(item.get("browse_id") or "")
+    texto_chk = f"{item.get('title') or ''} {item.get('artist') or ''}".lower()
+    penalizacion_fan = 10 if any(p in texto_chk for p in _PALABRAS_FAN_LYRICS) else 0
+
+    if tipo == "playlist":
+        if cat == "playlist" or pid.startswith(("VL", "PL", "OLAK")) or bid.startswith(("VL", "PL", "OLAK")):
+            base = 0
+        elif cat == "album" or pid.startswith("MPREb_") or bid.startswith("MPREb_"):
+            base = 1
+        elif cat == "song":
+            base = 2
+        else:
+            base = 3
+    else:
+        if cat == "song" and vid:
+            base = 0
+        elif cat == "top" and vid:
+            base = 1
+        elif cat in ("album", "playlist"):
+            base = 2
+        elif cat == "video" and vid:
+            base = 3
+        elif vid:
+            base = 3
+        else:
+            base = 4
+    return base + penalizacion_fan
+
+
+def _extraer_resultados_web_remix(
+    data: Mapping[str, Any],
+    limite: int,
+    *,
+    tipo: str = "cancion",
+) -> list[dict[str, Any]]:
+    """Extrae y prioriza resultados oficiales desde la respuesta JSON WEB_REMIX."""
+    if not isinstance(data, Mapping):
+        return []
+    estantes = _recolectar_estantes_web_remix(data)
+    if not estantes:
+        return []
+
+    candidatos: list[tuple[int, int, str, dict[str, Any]]] = []
+    idx = 0
+
+    for clase, nodo in estantes:
+        if clase == "card":
+            header = nodo.get("header", {}).get("musicCardShelfHeaderBasicRenderer", {})
+            titulo_est = _texto_runs_ytm(header.get("title", {})) if isinstance(header, Mapping) else ""
+            cat_est = _clasificar_estante_ytm(titulo_est, es_card=True)
+            item_card = _extraer_item_web_remix(nodo, cat_est)
+            if item_card is not None:
+                clave = (
+                    f"v:{item_card['video_id']}"
+                    if item_card["video_id"]
+                    else f"p:{item_card['playlist_id']}"
+                    if item_card["playlist_id"]
+                    else f"u:{item_card['url']}"
+                )
+                candidatos.append((_puntaje_item_web_remix(item_card, tipo), idx, clave, item_card))
+                idx += 1
+            sub_items = nodo.get("contents")
+            if isinstance(sub_items, list):
+                for sub in sub_items:
+                    if not isinstance(sub, Mapping):
+                        continue
+                    resp_item = sub.get("musicResponsiveListItemRenderer")
+                    if not isinstance(resp_item, Mapping):
+                        continue
+                    ext = _extraer_item_web_remix(resp_item, cat_est)
+                    if ext is None:
+                        continue
+                    clave = (
+                        f"v:{ext['video_id']}"
+                        if ext["video_id"]
+                        else f"p:{ext['playlist_id']}"
+                        if ext["playlist_id"]
+                        else f"u:{ext['url']}"
+                    )
+                    candidatos.append((_puntaje_item_web_remix(ext, tipo), idx, clave, ext))
+                    idx += 1
+        else:
+            titulo_est = _texto_runs_ytm(nodo.get("title", {}))
+            cat_est = _clasificar_estante_ytm(titulo_est, es_card=False)
+            items = nodo.get("contents")
+            if not isinstance(items, list):
+                continue
+            for entry in items:
+                if not isinstance(entry, Mapping):
+                    continue
+                resp_item = entry.get("musicResponsiveListItemRenderer")
+                if not isinstance(resp_item, Mapping):
+                    continue
+                ext = _extraer_item_web_remix(resp_item, cat_est)
+                if ext is None:
+                    continue
+                clave = (
+                    f"v:{ext['video_id']}"
+                    if ext["video_id"]
+                    else f"p:{ext['playlist_id']}"
+                    if ext["playlist_id"]
+                    else f"u:{ext['url']}"
+                )
+                candidatos.append((_puntaje_item_web_remix(ext, tipo), idx, clave, ext))
+                idx += 1
+
+    mejores: dict[str, tuple[int, int, dict[str, Any]]] = {}
+    for score, orden, clave, item in candidatos:
+        prev = mejores.get(clave)
+        if prev is None or (score, orden) < (prev[0], prev[1]):
+            mejores[clave] = (score, orden, item)
+
+    ordenados = sorted(mejores.values(), key=lambda x: (x[0], x[1]))
+    salida: list[dict[str, Any]] = []
+    for _, _, item in ordenados[:limite]:
+        salida.append({
+            "video_id": item["video_id"],
+            "playlist_id": item["playlist_id"],
+            "title": item["title"],
+            "artist": item["artist"],
+            "url": item["url"],
+        })
+    return salida
+
+
 def buscar_musica_ytm(
     consulta: str,
     *,
@@ -913,7 +1319,7 @@ def buscar_musica_ytm(
     timeout_s: Optional[float] = None,
     client_factory: Optional[Callable[..., Any]] = None,
 ) -> list[dict[str, Any]]:
-    """Busca música en Python con httpx (sin navegador) y poda resultados."""
+    """Busca música en YouTube Music (WEB_REMIX) con fallback defensivo a youtube.com/results."""
     texto = (consulta or "").strip()
     if not texto:
         return []
@@ -921,6 +1327,75 @@ def buscar_musica_ytm(
     max_items = max(1, min(int(limite), 10))
     timeout = float(timeout_s) if timeout_s is not None else min(obtener_timeout_aeri(), 5.0)
 
+    if client_factory is None:
+        if httpx is None:
+            return []
+        factory: Callable[..., Any] = httpx.Client
+    else:
+        factory = client_factory
+
+    user_agent = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    headers_web_remix = {
+        "Origin": "https://music.youtube.com",
+        "Referer": "https://music.youtube.com/",
+        "Content-Type": "application/json",
+        "User-Agent": user_agent,
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    }
+    payload_web_remix: dict[str, Any] = {
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": _YTM_CLIENT_VERSION,
+                "hl": "es",
+                "gl": "CL",
+            }
+        },
+        "query": texto,
+    }
+    if tipo == "cancion":
+        payload_web_remix["params"] = _PARAMS_YTM_CANCIONES
+
+    # 1. Intento principal: endpoint público JSON WEB_REMIX de YouTube Music
+    try:
+        with factory(timeout=timeout, follow_redirects=False) as client:
+            data_wr: Any = None
+            if callable(getattr(client, "stream", None)):
+                with client.stream(
+                    "POST",
+                    _URL_YTM_SEARCH,
+                    headers=headers_web_remix,
+                    json=payload_web_remix,
+                ) as resp:
+                    if getattr(resp, "status_code", 200) < 300:
+                        chunks = bytearray()
+                        for chunk in resp.iter_bytes():
+                            chunks.extend(chunk)
+                            if len(chunks) >= _MAX_BYTES_RESPUESTA_YTM:
+                                del chunks[_MAX_BYTES_RESPUESTA_YTM:]
+                                break
+                        raw_wr = chunks.decode("utf-8", errors="replace")
+                        if raw_wr.lstrip().startswith("{"):
+                            data_wr = json.loads(raw_wr)
+            else:
+                resp = client.post(
+                    _URL_YTM_SEARCH,
+                    headers=headers_web_remix,
+                    json=payload_web_remix,
+                )
+                if getattr(resp, "status_code", 200) < 300:
+                    data_wr = resp.json()
+            if isinstance(data_wr, Mapping):
+                res_wr = _extraer_resultados_web_remix(data_wr, max_items, tipo=tipo)
+                if res_wr:
+                    return res_wr
+    except Exception:
+        pass
+
+    # 2. Fallback defensivo: GET https://www.youtube.com/results?search_query=...
     prefijos_tipo = {
         "cancion": "",
         "artista": "artist ",
@@ -931,18 +1406,8 @@ def buscar_musica_ytm(
     query_efectiva = f"{prefijos_tipo.get(tipo, '')}{texto}".strip()
     url_busqueda = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query_efectiva)}"
 
-    if client_factory is None:
-        if httpx is None:
-            return []
-        factory: Callable[..., Any] = httpx.Client
-    else:
-        factory = client_factory
-
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": user_agent,
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
     }
     try:

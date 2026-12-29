@@ -66,8 +66,13 @@ class TestRouterLocal(unittest.TestCase):
     def test_termina_no_se_corrige_a_terminal(self):
         self.assertEqual(
             j.router_local("termina discord"),
+            [("confirmar_accion", {"comando": "cerrar_aplicacion", "app_name": "discord"})],
+        )
+        self.assertEqual(
+            j.router_local("sí"),
             [("cerrar_aplicacion", {"app_name": "discord"})],
         )
+        self.assertIsNone(j.memoria_contexto["confirmacion_pendiente"])
 
     def test_mover_ventana(self):
         self.assertEqual(

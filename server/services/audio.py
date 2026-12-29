@@ -23,58 +23,55 @@ def obtener_volumen() -> Optional[int]:
 
 
 def ajustar_volumen(accion: str, porcentaje: int = 10, aplicacion: str = None) -> str:
-    """Ajusta el volumen del sistema o de una aplicación específica."""
+    """Ajusta el volumen del sistema o de Aeri (ytm-rs)."""
+    if aplicacion:
+        app_norm = str(aplicacion).strip().lower()
+        if app_norm in ("aeri", "ytm-rs", "ytm_rs"):
+            try:
+                from services import musica_aeri
+            except ModuleNotFoundError as error:
+                if error.name not in ("services", "services.musica_aeri", "musica_aeri"):
+                    raise
+                from server.services import musica_aeri
+
+            if accion == "setear":
+                res = musica_aeri.ejecutar_comando_aeri(
+                    "set_volume", valor=max(0, min(100, int(porcentaje)))
+                )
+            elif accion == "subir":
+                res = musica_aeri.ejecutar_comando_aeri("volume_up")
+            elif accion == "bajar":
+                res = musica_aeri.ejecutar_comando_aeri("volume_down")
+            elif accion == "mutear":
+                res = musica_aeri.ejecutar_comando_aeri("set_volume", valor=0)
+            else:
+                return "Acción no reconocida."
+            return res
+
+        return (
+            f"No puedo ajustar el volumen individual de '{aplicacion}' con pamixer; "
+            "solo puedo ajustar el volumen general del sistema o el de Aeri."
+        )
+
     try:
         if accion == "mutear":
-            if aplicacion:
-                subprocess.run(
-                    ["pamixer", "--stream", "--toggle-mute",
-                     "--sink-input", aplicacion],
-                    check=True,
-                )
-                return f"Se cambió el mute de la aplicación: {aplicacion}."
-            else:
-                subprocess.run(["pamixer", "-t"], check=True)
-                return "Volumen general muteado o desmuteado."
+            subprocess.run(["pamixer", "-t"], check=True)
+            return "Volumen general muteado o desmuteado."
 
         elif accion == "setear":
-            if aplicacion:
-                subprocess.run(
-                    ["pamixer", "--stream", "--set-volume",
-                     str(porcentaje), "--sink-input", aplicacion],
-                    check=True,
-                )
-                return f"Volumen fijado exactamente al {porcentaje}% en {aplicacion}."
-            else:
-                subprocess.run(
-                    ["pamixer", "--set-volume", str(porcentaje)],
-                    check=True,
-                )
-                return f"Volumen general fijado exactamente al {porcentaje}%."
+            subprocess.run(
+                ["pamixer", "--set-volume", str(porcentaje)],
+                check=True,
+            )
+            return f"Volumen general fijado exactamente al {porcentaje}%."
 
         elif accion == "subir":
-            if aplicacion:
-                subprocess.run(
-                    ["pamixer", "--stream", "-i", str(porcentaje),
-                     "--sink-input", aplicacion],
-                    check=True,
-                )
-                return f"Volumen subido un {porcentaje}% en {aplicacion}."
-            else:
-                subprocess.run(["pamixer", "-i", str(porcentaje)], check=True)
-                return f"Volumen general subido un {porcentaje}%."
+            subprocess.run(["pamixer", "-i", str(porcentaje)], check=True)
+            return f"Volumen general subido un {porcentaje}%."
 
         elif accion == "bajar":
-            if aplicacion:
-                subprocess.run(
-                    ["pamixer", "--stream", "-d", str(porcentaje),
-                     "--sink-input", aplicacion],
-                    check=True,
-                )
-                return f"Volumen bajado un {porcentaje}% en {aplicacion}."
-            else:
-                subprocess.run(["pamixer", "-d", str(porcentaje)], check=True)
-                return f"Volumen general bajado un {porcentaje}%."
+            subprocess.run(["pamixer", "-d", str(porcentaje)], check=True)
+            return f"Volumen general bajado un {porcentaje}%."
 
         return "Acción no reconocida."
 

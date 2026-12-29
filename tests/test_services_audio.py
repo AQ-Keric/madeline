@@ -13,59 +13,56 @@ class TestServicesAudio(unittest.TestCase):
     """Verifica las 4 funciones de services.audio de forma aislada."""
 
     def test_ajustar_volumen_comandos_y_args(self):
-        """Verifica que ajustar_volumen invoque pamixer con los argumentos exactos."""
+        """Verifica volumen general con pamixer, delegación a Aeri y rechazo honesto en otras apps."""
+        from resultado import EstadoResultado, Resultado
+
         with mock.patch("services.audio.subprocess.run") as mock_run:
-            # 1. Mutear general
+            # 1. Comandos globales con pamixer
             res = audio.ajustar_volumen("mutear")
             mock_run.assert_called_with(["pamixer", "-t"], check=True)
             self.assertEqual(res, "Volumen general muteado o desmuteado.")
 
-            # 2. Mutear aplicación
-            res = audio.ajustar_volumen("mutear", aplicacion="spotify")
-            mock_run.assert_called_with(
-                ["pamixer", "--stream", "--toggle-mute", "--sink-input", "spotify"],
-                check=True,
-            )
-            self.assertEqual(res, "Se cambió el mute de la aplicación: spotify.")
-
-            # 3. Setear general
             res = audio.ajustar_volumen("setear", porcentaje=45)
             mock_run.assert_called_with(["pamixer", "--set-volume", "45"], check=True)
             self.assertEqual(res, "Volumen general fijado exactamente al 45%.")
 
-            # 4. Setear aplicación
-            res = audio.ajustar_volumen("setear", porcentaje=30, aplicacion="vlc")
-            mock_run.assert_called_with(
-                ["pamixer", "--stream", "--set-volume", "30", "--sink-input", "vlc"],
-                check=True,
-            )
-            self.assertEqual(res, "Volumen fijado exactamente al 30% en vlc.")
-
-            # 5. Subir general y aplicación
             res = audio.ajustar_volumen("subir", porcentaje=15)
             mock_run.assert_called_with(["pamixer", "-i", "15"], check=True)
             self.assertEqual(res, "Volumen general subido un 15%.")
 
-            res = audio.ajustar_volumen("subir", porcentaje=20, aplicacion="discord")
-            mock_run.assert_called_with(
-                ["pamixer", "--stream", "-i", "20", "--sink-input", "discord"],
-                check=True,
-            )
-            self.assertEqual(res, "Volumen subido un 20% en discord.")
-
-            # 6. Bajar general y aplicación
             res = audio.ajustar_volumen("bajar", porcentaje=10)
             mock_run.assert_called_with(["pamixer", "-d", "10"], check=True)
             self.assertEqual(res, "Volumen general bajado un 10%.")
 
-            res = audio.ajustar_volumen("bajar", porcentaje=5, aplicacion="zen")
-            mock_run.assert_called_with(
-                ["pamixer", "--stream", "-d", "5", "--sink-input", "zen"],
-                check=True,
-            )
-            self.assertEqual(res, "Volumen bajado un 5% en zen.")
+            # 2. Delegación limpia a Aeri / ytm-rs (sin pamixer --stream)
+            mock_run.reset_mock()
+            with mock.patch(
+                "services.musica_aeri.ejecutar_comando_aeri",
+                return_value=Resultado(ok=True, mensaje="OK Aeri", estado=EstadoResultado.SUCCESS),
+            ) as mock_aeri:
+                self.assertEqual(audio.ajustar_volumen("setear", porcentaje=120, aplicacion="aeri"), "OK Aeri")
+                mock_aeri.assert_called_with("set_volume", valor=100)
 
-            # 7. Acción no reconocida
+                self.assertEqual(audio.ajustar_volumen("subir", aplicacion="ytm-rs"), "OK Aeri")
+                mock_aeri.assert_called_with("volume_up")
+
+                self.assertEqual(audio.ajustar_volumen("bajar", aplicacion="aeri"), "OK Aeri")
+                mock_aeri.assert_called_with("volume_down")
+
+                self.assertEqual(audio.ajustar_volumen("mutear", aplicacion="ytm_rs"), "OK Aeri")
+                mock_aeri.assert_called_with("set_volume", valor=0)
+
+                self.assertEqual(audio.ajustar_volumen("invalida", aplicacion="aeri"), "Acción no reconocida.")
+            mock_run.assert_not_called()
+
+            # 3. Otras aplicaciones: mensaje honesto sin llamar pamixer --stream
+            for app in ("vlc", "discord"):
+                res = audio.ajustar_volumen("setear", porcentaje=30, aplicacion=app)
+                self.assertIn(app, res)
+                self.assertIn("solo puedo ajustar el volumen general del sistema o el de Aeri", res)
+            mock_run.assert_not_called()
+
+            # 4. Acción no reconocida global
             res = audio.ajustar_volumen("invalida")
             self.assertEqual(res, "Acción no reconocida.")
 

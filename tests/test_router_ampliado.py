@@ -154,21 +154,38 @@ class TestRouterMovimientoVentanas(unittest.TestCase):
 class TestRouterAplicaciones(unittest.TestCase):
     def test_abrir_y_cerrar_variaciones(self):
         casos = [
-            ("Abre Steam", [("abrir_aplicacion", {"app_name": "steam"})]),
-            ("Abro Steam", [("abrir_aplicacion", {"app_name": "steam"})]),
-            ("Quiero abrir Firefox", [("abrir_aplicacion", {"app_name": "firefox"})]),
-            ("Voy a abrir Discord", [("abrir_aplicacion", {"app_name": "discord"})]),
-            ("Cierra Discord", [("cerrar_aplicacion", {"app_name": "discord"})]),
-            ("Cierro Discord", [("cerrar_aplicacion", {"app_name": "discord"})]),
-            ("Quiero cerrar Firefox", [("cerrar_aplicacion", {"app_name": "firefox"})]),
-            ("Cierra Steam y Discord", [
-                ("cerrar_aplicacion", {"app_name": "steam"}),
-                ("cerrar_aplicacion", {"app_name": "discord"}),
-            ]),
+            ("Abre Steam", [("abrir_aplicacion", {"app_name": "steam"})], None),
+            ("Abro Steam", [("abrir_aplicacion", {"app_name": "steam"})], None),
+            ("Quiero abrir Firefox", [("abrir_aplicacion", {"app_name": "firefox"})], None),
+            ("Voy a abrir Discord", [("abrir_aplicacion", {"app_name": "discord"})], None),
+            (
+                "Cierra Discord",
+                [("confirmar_accion", {"comando": "cerrar_aplicacion", "app_name": "discord"})],
+                [("cerrar_aplicacion", {"app_name": "discord"})],
+            ),
+            (
+                "Cierro Discord",
+                [("confirmar_accion", {"comando": "cerrar_aplicacion", "app_name": "discord"})],
+                [("cerrar_aplicacion", {"app_name": "discord"})],
+            ),
+            (
+                "Quiero cerrar Firefox",
+                [("confirmar_accion", {"comando": "cerrar_aplicacion", "app_name": "firefox"})],
+                [("cerrar_aplicacion", {"app_name": "firefox"})],
+            ),
+            (
+                "Cierra Steam y Discord",
+                [("confirmar_accion", {"comando": "cerrar_aplicacion", "apps": ["steam", "discord"]})],
+                [("cerrar_aplicacion", {"apps": ["steam", "discord"]})],
+            ),
         ]
-        for f, esp in casos:
+        for f, esp, esp_conf in casos:
             with self.subTest(frase=f):
+                ms.memoria_contexto["confirmacion_pendiente"] = None
                 self.assertEqual(ms.router_local(f), esp)
+                if esp_conf is not None:
+                    self.assertEqual(ms.router_local("sí"), esp_conf)
+                    self.assertIsNone(ms.memoria_contexto["confirmacion_pendiente"])
 
 
 class TestRouterMusica(unittest.TestCase):

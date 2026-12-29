@@ -187,7 +187,11 @@ def estado_sistema_detallado(
                 if error_srv.name not in ("server", "server.services", "server.services.archivos"):
                     raise
                 obtener_raices_autorizadas = None  # type: ignore[assignment]
-        raices = obtener_raices_autorizadas() if obtener_raices_autorizadas is not None else ()
+        raices = (
+            (Path("/"), *obtener_raices_autorizadas())
+            if obtener_raices_autorizadas is not None
+            else (Path("/"),)
+        )
     else:
         raices = tuple(rutas_raiz)
 

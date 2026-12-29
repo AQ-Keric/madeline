@@ -36,6 +36,7 @@ TOOLS_AGENTICAS: frozenset[str] = frozenset({
     "mover_archivo",
     "deshacer_movimiento_archivo",
     "leer_contexto_escritorio",
+    "estado_sistema",
     "reproducir_musica_aeri",
     "control_aeri",
     "activar_escena",
@@ -181,14 +182,33 @@ class ResultadoAgente:
 def requiere_modo_agente(
     mensaje_usuario: str,
     tools_definiciones: Optional[Sequence[LLMToolDefinition]],
+    *,
+    catalogo_completo: bool = False,
+    tools_tema: Optional[Sequence[Any]] = None,
 ) -> bool:
     """Determina si el turno requiere el bucle agéntico acotado o el camino FAST."""
     if not tools_definiciones:
         return False
-    if any(t.nombre in TOOLS_AGENTICAS for t in tools_definiciones):
-        return True
     norm = _sin_tildes((mensaje_usuario or "").lower()).strip()
-    return bool(_PATRON_TAREA_COMPUESTA.search(norm))
+    if not catalogo_completo:
+        if any(t.nombre in TOOLS_AGENTICAS for t in tools_definiciones):
+            return True
+        return bool(_PATRON_TAREA_COMPUESTA.search(norm))
+    if _PATRON_TAREA_COMPUESTA.search(norm):
+        return True
+    if re.search(r"\b(?:mas\s+reciente|ultim[oa]s?|recientes?)\b", norm):
+        return True
+    if tools_tema:
+        for item in tools_tema:
+            if isinstance(item, str):
+                nombre = item
+            elif isinstance(item, dict):
+                nombre = str((item.get("function") or {}).get("name") or "")
+            else:
+                nombre = str(getattr(item, "nombre", "") or "")
+            if nombre in TOOLS_AGENTICAS:
+                return True
+    return False
 
 
 def _recortar_en_frontera(texto: str, max_chars: int) -> str:

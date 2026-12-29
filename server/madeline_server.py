@@ -61,6 +61,7 @@ from tools import (  # noqa: E402
     EspecificacionTool,
     NivelPermiso,
     args_canonicos,
+    mensaje_confirmacion_voz,
     solicitar_confirmacion_conversacional,
 )
 from tools.catalogo import (  # noqa: E402
@@ -1606,6 +1607,16 @@ def estado_sistema() -> Resultado:
             sensores_fn=lambda: s,
             resource_manager=obtener_resource_manager(),
         )
+        discos = evidencia.get("discos") or []
+        if discos:
+            partes_discos = [
+                (
+                    f"{d['ruta']} con {str(round(float(d['libre_gb']), 1)).replace('.', ',')} "
+                    f"gigas libres de {str(round(float(d['total_gb']), 1)).replace('.', ',')}"
+                )
+                for d in discos
+            ]
+            texto = f"{texto} Discos: {'; '.join(partes_discos)}."
         return Resultado(
             ok=True,
             mensaje=texto,
@@ -2575,6 +2586,7 @@ ALIAS_SIN_CORRECCION = {
     "sublime", "firefox", "dolphin", "arduino", "motrix", "pokemon",
     "pokémon", "roblox", "battlefield", "lutris", "zomboid",
     "pavucontrol", "rstudio", "r studio", "hacknet", "emulador de 3ds",
+    "archivos", "minecraft",
 }
 
 # Para CERRAR, el proceso real a matar a veces no es el mismo binario
@@ -3686,6 +3698,31 @@ def _construir_catalogo_tools() -> CatalogoTools:
         descripcion = fn.get("description", "")
         parametros = fn.get("parameters", {"type": "object", "properties": {}})
 
+        if nombre == "ajustar_volumen":
+            descripcion = (
+                "Ajusta el volumen general del sistema (subir, bajar, setear, mutear). "
+                "Para el volumen propio de Aeri usa control_aeri con set_volume."
+            )
+            parametros = {
+                "type": "object",
+                "properties": {
+                    "accion": {
+                        "type": "string",
+                        "enum": ["subir", "bajar", "mutear", "setear"],
+                    },
+                    "porcentaje": {
+                        "type": "integer",
+                        "description": "Nivel o incremento de volumen. Por defecto 10.",
+                    },
+                },
+                "required": ["accion"],
+            }
+        elif nombre == "estado_sistema":
+            descripcion = (
+                "Obtiene uso de RAM, CPU, temperatura, GPU, espacio libre en discos "
+                "y perfil de ResourceManager."
+            )
+
         if nombre in _TOOLS_LEGACY_F01:
             nivel = NivelPermiso.SENSIBLE_F01
         elif nombre in _TOOLS_LEGACY_LECTURA:
@@ -3818,6 +3855,25 @@ def _construir_catalogo_tools() -> CatalogoTools:
 
 catalogo_tools = _construir_catalogo_tools()
 
+_TOOLS_OCULTAS_LLM: frozenset[str] = frozenset({"abrir_radio_musica", "control_multimedia"})
+
+
+def catalogo_unificado_gemini() -> list[dict]:
+    """Devuelve el catálogo unificado estable y ordenado alfabéticamente para Gemini."""
+    nombres = sorted(n for n in catalogo_tools._specs if n not in _TOOLS_OCULTAS_LLM)
+    return catalogo_tools.esquemas_openai(nombres)
+
+
+def resolver_tools_para_proveedor(proveedor: Any, texto: str) -> list[dict]:
+    """Resuelve los esquemas de tools según proveedor (catálogo estable para Gemini)."""
+    if getattr(proveedor, "nombre", "") != "gemini":
+        return tools_necesarias(texto)
+    if es_pregunta_explicativa_o_hipotetica(texto) or es_orden_negada(texto):
+        return [t for t in tools if t["function"]["name"] == "buscar_en_web"]
+    if PATRON_PREGUNTA_CONCEPTUAL.search(texto):
+        return []
+    return catalogo_unificado_gemini()
+
 
 # ============================================================
 # ROUTER LOCAL
@@ -3856,6 +3912,7 @@ PALABRAS_PROTEGIDAS = {
     "video", "anterior", "siguiente", "repite", "salta", "cambia", "ponle",
     "dale", "todo", "todos", "nada", "algo", "ahora", "antes", "después",
     "despues", "donde", "dónde", "cuando", "cuándo", "quien", "quién",
+    "archivo", "archivos", "minecraft", "disco", "discos", "escena", "aeri",
 }
 
 # Verbos de abrir/cerrar/mover: evita que un verbo real ("termina",
@@ -4175,11 +4232,19 @@ PATRON_VOLUMEN = (
 )
 
 
+_PATRON_APP_VOLUMEN = re.compile(
+    r"\b(?:aeri|ytm-rs|spotify|discord|vesktop|vlc|firefox|zen|chrome|chromium|steam|youtube|mpv)\b",
+    re.IGNORECASE,
+)
+
+
 def extraer_orden_volumen(t: str):
     """Devuelve los argumentos de ajustar_volumen, o None.
 
     "sube el volumen 20" / "súbele" -> subir; "baja el volumen al 30"
     -> setear 30 (antes bajaba 30 puntos); "sube el brillo" -> None."""
+    if _PATRON_APP_VOLUMEN.search(t):
+        return None
     for match in re.finditer(PATRON_VOLUMEN, t):
         verbo, objeto, prep, numero = match.group("verbo", "objeto", "prep", "numero")
 
@@ -4609,32 +4674,40 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
     if orden_volumen:
         comandos.append(("volumen", orden_volumen))
 
-    if re.search(
-        INICIO_ORDEN
-        + r"(?:mute|mutea|mutear|silencia|silenciar|desmutea|desmutear)"
-        + r"(?:\s+(?:el\s+|la\s+)?(?:volumen|audio|sonido|m[uú]sica|todo))?"
-        + FIN_ORDEN,
-        t
+    if (
+        re.search(
+            INICIO_ORDEN
+            + r"(?:mute|mutea|mutear|silencia|silenciar|desmutea|desmutear)"
+            + r"(?:\s+(?:el\s+|la\s+)?(?:volumen|audio|sonido|m[uú]sica|todo))?"
+            + FIN_ORDEN,
+            t,
+        )
+        and not _PATRON_APP_VOLUMEN.search(t)
     ):
         comandos.append(("volumen", {"accion": "mutear"}))
 
     if (
-        "estado del sistema" in t
-        or "estado del pc" in t
-        or "estado del computador" in t
-        or "uso de ram" in t
-        or "uso de cpu" in t
-        or "cuánta ram" in t
-        or "cuanta ram" in t
+        (
+            "estado del sistema" in t
+            or "estado del pc" in t
+            or "estado del computador" in t
+            or "uso de ram" in t
+            or "uso de cpu" in t
+            or "cuánta ram" in t
+            or "cuanta ram" in t
+        )
+        and not re.search(r"\b(?:discos?|espacio|gpu|vram|gr[aá]fica|perfil|juego)\b", t)
     ):
         comandos.append(("estado_sistema", {}))
 
     if re.search(
         r"\b(cierra todo|cerrar todo|cierra las aplicaciones|"
         r"modo pánico|modo panico)\b",
-        t
+        t,
     ):
-        comandos.append(("cerrar_todo", {}))
+        if not _solo_inspeccion:
+            memoria_contexto.fijar_confirmacion({}, origen=origen, comando="cerrar_todo")
+        return [("confirmar_accion", {"comando": "cerrar_todo"})]
 
     if re.search(
         r"\b(?:prende|enciende|activa|habilita|conecta(?:r)?)\s+(?:el\s+)?bluetooth\b",
@@ -4757,15 +4830,15 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
     # extraemos cada app individual con extraer_apps_de_fragmento().
     # Así "cierra discord y steam" genera dos comandos, no uno.
 
-    patron_cerrar = (
-        rf"\b(?:{patron_verbos('cerrar')})\s+"
-        rf"{ARTICULO}(?:{APPS_REGEX})"
-        rf"(?:{SEPARADOR_LISTA}{ARTICULO}(?:{APPS_REGEX}))*\b"
+    _es_frase_archivos = bool(
+        re.search(
+            r"\b(?:archivos?|pdfs?|documentos?|descargas?|recientes?|[uú]ltim[oa]s?|"
+            r"fotos?|im[aá]genes|imagen|zips?|rars?|carpetas?|instalador(?:es)?|"
+            r"apks?|isos?|torrents?|mods?)\b",
+            t_crudo,
+            re.IGNORECASE,
+        )
     )
-
-    for match in re.finditer(patron_cerrar, t):
-        for app_name in extraer_apps_de_fragmento(match.group(0)):
-            comandos.append(("cerrar_aplicacion", {"app_name": app_name}))
 
     patron_abrir = (
         rf"\b(?:{patron_verbos('abrir')})\s+"
@@ -4773,17 +4846,47 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
         rf"(?:{SEPARADOR_LISTA}{ARTICULO}(?:{APPS_REGEX}))*"
         rf"(?:\s+(?:en|al)\s+{ARTICULO}{DESTINO}(\d+))?\b"
     )
+    _permite_abrir = not _es_frase_archivos or bool(
+        re.search(r"\b(?:explorador|dolphin|nautilus)\b", t_crudo, re.IGNORECASE)
+    )
+    _hay_abrir_en_frase = _permite_abrir and bool(re.search(patron_abrir, t))
 
-    for match in re.finditer(patron_abrir, t):
-        escritorio = int(match.group(1)) if match.group(1) else None
+    patron_cerrar = (
+        rf"\b(?:{patron_verbos('cerrar')})\s+"
+        rf"{ARTICULO}(?:{APPS_REGEX})"
+        rf"(?:{SEPARADOR_LISTA}{ARTICULO}(?:{APPS_REGEX}))*\b"
+    )
 
+    apps_cerrar: list[str] = []
+    for match in re.finditer(patron_cerrar, t):
         for app_name in extraer_apps_de_fragmento(match.group(0)):
-            argumentos = {"app_name": app_name}
+            if app_name not in apps_cerrar:
+                apps_cerrar.append(app_name)
+    if apps_cerrar and not _hay_abrir_en_frase:
+        if len(apps_cerrar) == 1:
+            args_c = {"app_name": apps_cerrar[0]}
+            if not _solo_inspeccion:
+                memoria_contexto.fijar_confirmacion(args_c, origen=origen, comando="cerrar_aplicacion")
+            return [("confirmar_accion", {"comando": "cerrar_aplicacion", "app_name": apps_cerrar[0]})]
+        args_c = {"apps": apps_cerrar}
+        if not _solo_inspeccion:
+            memoria_contexto.fijar_confirmacion(args_c, origen=origen, comando="cerrar_aplicacion")
+        return [("confirmar_accion", {"comando": "cerrar_aplicacion", "apps": apps_cerrar})]
+    if apps_cerrar and _hay_abrir_en_frase:
+        for app_name in apps_cerrar:
+            comandos.append(("cerrar_aplicacion", {"app_name": app_name}))
 
-            if escritorio:
-                argumentos["escritorio"] = escritorio
+    if _permite_abrir:
+        for match in re.finditer(patron_abrir, t):
+            escritorio = int(match.group(1)) if match.group(1) else None
 
-            comandos.append(("abrir_aplicacion", argumentos))
+            for app_name in extraer_apps_de_fragmento(match.group(0)):
+                argumentos = {"app_name": app_name}
+
+                if escritorio:
+                    argumentos["escritorio"] = escritorio
+
+                comandos.append(("abrir_aplicacion", argumentos))
 
     patron_mover_activa = (
         rf"\b(?:{patron_verbos('mover')})\s+"
@@ -4806,15 +4909,19 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
         rf"(?:al|a)\s+{ARTICULO}{DESTINO}(\d+|anterior|previo|atr[aá]s|atras|siguiente|pr[oó]ximo|proximo|adelante)\b"
     )
 
-    for match in re.finditer(patron_mover, t, flags=re.IGNORECASE):
-        destino_val = match.group(1).lower()
-        escritorio = int(destino_val) if destino_val.isdigit() else destino_val
+    _permite_ventanas = not _es_frase_archivos or bool(
+        re.search(r"\b(?:ventana|ventanas|escritorio|workspace)\b", t_crudo, re.IGNORECASE)
+    )
+    if _permite_ventanas:
+        for match in re.finditer(patron_mover, t, flags=re.IGNORECASE):
+            destino_val = match.group(1).lower()
+            escritorio = int(destino_val) if destino_val.isdigit() else destino_val
 
-        for app_name in extraer_apps_de_fragmento(match.group(0)):
-            comandos.append(("mover_ventana", {
-                "app_name": app_name,
-                "escritorio": escritorio,
-            }))
+            for app_name in extraer_apps_de_fragmento(match.group(0)):
+                comandos.append(("mover_ventana", {
+                    "app_name": app_name,
+                    "escritorio": escritorio,
+                }))
 
     patron_cambiar_esc = (
         INICIO_ORDEN
@@ -4827,10 +4934,11 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
         r")\b"
     )
 
-    for match in re.finditer(patron_cambiar_esc, t, flags=re.IGNORECASE):
-        destino_val = (match.group("esc1") or match.group("esc2")).lower()
-        escritorio = int(destino_val) if destino_val.isdigit() else destino_val
-        comandos.append(("cambiar_escritorio", {"escritorio": escritorio}))
+    if _permite_ventanas:
+        for match in re.finditer(patron_cambiar_esc, t, flags=re.IGNORECASE):
+            destino_val = (match.group("esc1") or match.group("esc2")).lower()
+            escritorio = int(destino_val) if destino_val.isdigit() else destino_val
+            comandos.append(("cambiar_escritorio", {"escritorio": escritorio}))
 
     return comandos
 
@@ -5495,6 +5603,9 @@ def tools_necesarias(texto: str):
         nombres.discard("abrir_radio_musica")
         nombres.discard("control_multimedia")
 
+    if ("musica_aeri" in temas_cat or re.search(r"\b(?:aeri|ytm-rs)\b", t_clean)) and "volumen" in temas:
+        nombres.discard("ajustar_volumen")
+
     # Desambiguación: archivos vs web / apps / ventanas
     if "archivos" in temas_cat:
         if not _PATRON_WEB_EXPLICITA.search(texto):
@@ -5678,6 +5789,18 @@ def contexto_sesion_ligero(origen: str, mensaje_usuario: str) -> str:
 def ejecutar_comando_local(nombre: str, args: dict):
     """Ejecuta un comando resuelto sin llamar a Groq."""
     if nombre == "confirmar_accion":
+        if args.get("comando") == "cerrar_todo":
+            return mensaje_confirmacion_voz("cerrar_todo", {})
+        if args.get("comando") == "cerrar_aplicacion":
+            if isinstance(args.get("apps"), list) and args["apps"]:
+                return (
+                    f"¿Confirmas que quieres cerrar {', '.join(args['apps'])}, "
+                    "Keric? Di 'sí' para seguir."
+                )
+            return mensaje_confirmacion_voz(
+                "cerrar_aplicacion",
+                {"app_name": args.get("app_name", "la aplicación")},
+            )
         verbo = "apagar" if args.get("accion") == "apagar" else "reiniciar"
         return f"¿Confirmas que quieres {verbo} el sistema, Keric? Di 'sí' para seguir."
 
@@ -5758,6 +5881,21 @@ def ejecutar_comando_local(nombre: str, args: dict):
         return programar_recordatorio(**args)
 
     if nombre == "cerrar_aplicacion":
+        if isinstance(args.get("apps"), list) and args["apps"]:
+            res_lista = [
+                normalizar_resultado(cerrar_aplicacion(app_name=a), "cerrar_aplicacion")
+                for a in args["apps"]
+            ]
+            alguno_ok = any(r.ok for r in res_lista)
+            return Resultado(
+                ok=alguno_ok,
+                mensaje=" ".join(r.mensaje for r in res_lista),
+                evidencia={
+                    "apps": list(args["apps"]),
+                    "cerradas": [a for a, r in zip(args["apps"], res_lista) if r.ok],
+                },
+                estado=EstadoResultado.SUCCESS if alguno_ok else EstadoResultado.FAILURE,
+            )
         return cerrar_aplicacion(**args)
 
     if nombre == "abrir_aplicacion":
@@ -6492,10 +6630,8 @@ async def _procesar_mensaje(
                 audio_path_response = await procesar_salida_de_voz(texto_resp, origen)
                 return ChatResponse(response=texto_resp, audio_path=audio_path_response)
 
-        # 2. ROUTER LOCAL
-        comandos = router_local(mensaje_usuario, origen=origen)
-
         # 2.0 Detección de órdenes contradictorias coordinadas en el texto
+        # (ANTES del router local para no dejar confirmacion_pendiente colgada)
         if not es_orden_negada(mensaje_usuario) and not es_pregunta_explicativa_o_hipotetica(mensaje_usuario):
             conflicto_txt = detectar_conflicto_en_texto(
                 mensaje_usuario,
@@ -6508,6 +6644,9 @@ async def _procesar_mensaje(
                 registro["acciones"] = []
                 audio_path_response = await procesar_salida_de_voz(conflicto_txt.pregunta, origen)
                 return ChatResponse(response=conflicto_txt.pregunta, audio_path=audio_path_response)
+
+        # 2. ROUTER LOCAL
+        comandos = router_local(mensaje_usuario, origen=origen)
 
         # 2.1 Aclaración Bluetooth -> registrar desambiguación multiturno estructurada
         if (
@@ -6538,6 +6677,26 @@ async def _procesar_mensaje(
         if not comandos and not es_orden_negada(mensaje_usuario) and not es_pregunta_explicativa_o_hipotetica(mensaje_usuario):
             estado_ref, cmds_ref, desamb_ref = resolver_referente_contextual(mensaje_usuario, snap_act)
             if estado_ref == "RESUELTA":
+                destructivo = next(
+                    (
+                        (cmd_r, args_r)
+                        for cmd_r, args_r in cmds_ref
+                        if cmd_r in ("cerrar_aplicacion", "cerrar_todo")
+                    ),
+                    None,
+                )
+                if destructivo is not None:
+                    cmd_ref, args_ref = destructivo
+                    res_conf = solicitar_confirmacion_conversacional(
+                        gestor_estado_conversacional,
+                        origen,
+                        cmd_ref,
+                        args_ref,
+                    )
+                    registro["ruta"] = "router"
+                    registro["acciones"] = [["confirmar_accion", {"comando": cmd_ref, **args_ref}]]
+                    audio_path_response = await procesar_salida_de_voz(res_conf.mensaje, origen)
+                    return ChatResponse(response=res_conf.mensaje, audio_path=audio_path_response)
                 registro["ruta"] = "router"
                 registro["acciones"] = [[n, a] for n, a in cmds_ref]
                 resultados = await ejecutar_comandos_locales_async(cmds_ref, origen=origen)
@@ -6674,8 +6833,9 @@ async def _procesar_mensaje(
         # Mensaje actual del usuario SIEMPRE al final:
         mensajes_llm.append(LLMMessage.user(mensaje_usuario))
 
-        tools_mensaje = tools_necesarias(mensaje_usuario)
         proveedor = await obtener_llm_provider_async()
+        tools_mensaje = resolver_tools_para_proveedor(proveedor, mensaje_usuario)
+        es_catalogo_completo = getattr(proveedor, "nombre", "") == "gemini" and len(tools_mensaje) >= 30
         registro["ruta"] = proveedor.nombre
         registro["tools_enviadas"] = [t["function"]["name"] for t in tools_mensaje]
 
@@ -6791,7 +6951,17 @@ async def _procesar_mensaje(
             return fn_name_eff, res_norm_local, img_path_local
 
         # 4. CAMINO AGÉNTICO ACOTADO (U-5.3)
-        if requiere_modo_agente(mensaje_usuario, tools_definiciones):
+        usar_agente = (
+            requiere_modo_agente(
+                mensaje_usuario,
+                tools_definiciones,
+                catalogo_completo=True,
+                tools_tema=tools_necesarias(mensaje_usuario),
+            )
+            if es_catalogo_completo
+            else requiere_modo_agente(mensaje_usuario, tools_definiciones)
+        )
+        if usar_agente:
             modelo_agente: Optional[str] = None
             resolver_mod = getattr(proveedor, "resolver_modelo", None)
             if callable(resolver_mod):
@@ -6801,12 +6971,34 @@ async def _procesar_mensaje(
                     modelo_agente = None
 
             async def _llamar_llm_agente(sol: LLMRequest, *, perfil: str = "agent", paso_actual: int = 1) -> LLMResponse:
-                return await _generar_con_proveedor(
-                    proveedor,
-                    sol,
-                    perfil=perfil,
-                    pasos_agente=paso_actual,
-                )
+                try:
+                    return await _generar_con_proveedor(
+                        proveedor,
+                        sol,
+                        perfil=perfil,
+                        pasos_agente=paso_actual,
+                    )
+                except LLMToolCallRejectionError as e:
+                    if not sol.tools:
+                        raise
+                    print(f"[!] Proveedor LLM rechazó tools en agente, reintentando sin tools: {e}")
+                    sol_sin_tools = LLMRequest(
+                        mensajes=sol.mensajes,
+                        tools=None,
+                        tool_choice=None,
+                        temperature=sol.temperature,
+                        max_tokens=sol.max_tokens,
+                        reasoning_effort=sol.reasoning_effort,
+                        timeout=sol.timeout,
+                        model=sol.model,
+                        contexto_dinamico=sol.contexto_dinamico,
+                    )
+                    return await _generar_con_proveedor(
+                        proveedor,
+                        sol_sin_tools,
+                        perfil=perfil,
+                        pasos_agente=paso_actual,
+                    )
 
             planificador = PlanificadorAgente(
                 config=ConfigAgente.desde_entorno(),
