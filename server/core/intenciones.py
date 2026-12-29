@@ -26,6 +26,7 @@ try:
         OpcionDesambiguacion,
         _congelar_mapping,
         _descongelar_mapping,
+        calcular_edad,
     )
 except ModuleNotFoundError as error:
     if error.name != "core":
@@ -36,6 +37,7 @@ except ModuleNotFoundError as error:
         OpcionDesambiguacion,
         _congelar_mapping,
         _descongelar_mapping,
+        calcular_edad,
     )
 
 
@@ -479,7 +481,17 @@ def resolver_referente_contextual(
         )
 
     if _PATRON_ABRIR_PRONOMINAL.search(limpio):
+        archivo_reciente = next(
+            (o for o in snap.objetos_sesion if o.tipo == "archivo" and o.ruta),
+            None,
+        )
         ent = entidades.get("aplicacion")
+        if archivo_reciente is not None and (
+            ent is None
+            or calcular_edad(archivo_reciente.actualizado_en, ahora=snap.evaluada_en)
+            <= calcular_edad(ent.actualizada_en, ahora=snap.evaluada_en)
+        ):
+            return "NO_APLICA", [], None
         if ent is not None:
             return "RESUELTA", [("abrir_aplicacion", {"app_name": ent.valor})], None
         return (

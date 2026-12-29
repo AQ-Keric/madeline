@@ -1783,8 +1783,8 @@ class TestU54AeriEscenas(unittest.TestCase):
                 tools_tema=madeline_server.tools_necesarias("¿qué tiempo hará mañana en santiago?"),
             )
         )
-        # Turno con tema agéntico -> AGENT
-        self.assertTrue(
+        # Turno simple de búsqueda de archivo con catálogo completo -> FAST
+        self.assertFalse(
             requiere_modo_agente(
                 "busca mi pdf de redes",
                 defs_cat,
@@ -1792,13 +1792,31 @@ class TestU54AeriEscenas(unittest.TestCase):
                 tools_tema=madeline_server.tools_necesarias("busca mi pdf de redes"),
             )
         )
-        # Turno con palabra "más reciente" / "último" -> AGENT
-        self.assertTrue(
+        # Consulta simple con palabra "más reciente" -> FAST
+        self.assertFalse(
             requiere_modo_agente(
                 "dime el más reciente",
                 defs_cat,
                 catalogo_completo=True,
                 tools_tema=[],
+            )
+        )
+        # Acción sobre búsqueda aún no resuelta -> AGENT
+        self.assertTrue(
+            requiere_modo_agente(
+                "abre el último pdf descargado",
+                defs_cat,
+                catalogo_completo=True,
+                tools_tema=madeline_server.tools_necesarias("abre el último pdf descargado"),
+            )
+        )
+        # 2 familias distintas en tools_tema -> AGENT
+        self.assertTrue(
+            requiere_modo_agente(
+                "revisa mi PC y musica",
+                defs_cat,
+                catalogo_completo=True,
+                tools_tema=["estado_sistema", "reproducir_musica_aeri"],
             )
         )
         # Turno compuesto -> AGENT

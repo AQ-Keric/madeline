@@ -45,12 +45,62 @@ TOOLS_AGENTICAS: frozenset[str] = frozenset({
 
 _PATRON_TAREA_COMPUESTA = re.compile(
     r"(?:"
-    r"\b(?:luego|despues|paso\s+a\s+paso|organiza\w*|ordena\w*)\b"
+    r"\b(?:luego|despues|paso\s+a\s+paso|"
+    r"organiza(?:r|me|lo|la|los|las)?|ordena(?:r|me|lo|la|los|las)?)\b"
     r"|\bprimero\b.+\by\b"
-    r"|\by\s+(?:abre|abrir|abreme|mueve|mover|busca|buscar|dime|resume|resumeme|"
-    r"revisa|revisame|deshaz|deshacer|cierra|cerrar|comprueba|verifica|leeme|lee)\b"
+    r"|\b(?:y|e)(?:\s+tambien)?\s+(?:abre|abrir|abreme|abrelo|abrela|abrelos|abrelas|"
+    r"mueve|mover|muevelo|muevela|busca|buscar|buscame|dime|resume|resumeme|"
+    r"revisa|revisame|deshaz|deshacer|cierra|cerrar|cerrame|cierralo|cierrala|"
+    r"comprueba|verifica|leeme|lee|pon|ponme|reproduce|activa|pausa|encola|"
+    r"bajale|subele|baja|sube|silencia|mutea|ajusta|apaga|enciende|"
+    r"conecta|desconecta|manda|envia|cambia|borra|elimina)\b"
     r")"
 )
+
+_PATRON_ACCION_SOBRE_BUSQUEDA = re.compile(
+    r"\b(?:abre|abrir|abreme|abres|mueve|mover|mueveme|pasa|pasame|manda|mandame|"
+    r"envia|enviame|renombra|comprime|descomprime|borra|borrar|elimina|eliminar|"
+    r"reenvia|reenviar)\b[^?,;]{0,60}\b(?:ultim[oa]s?|mas\s+recientes?|"
+    r"descargad[oa]s?|bajad[oa]s?|lo\s+que\s+(?:baje|descargue))\b"
+)
+
+_PATRON_ORGANIZAR_MOVER = re.compile(
+    r"\b(?:organiza\w*|ordena\w*|verifica\w*|comprueba\w*|confirma\w*|despues|luego)\b"
+)
+
+_MAPA_FAMILIA_TOOL_AGENTICA: dict[str, str] = {
+    "buscar_archivos_recientes": "archivos",
+    "abrir_archivo": "archivos",
+    "mover_archivo": "archivos",
+    "deshacer_movimiento_archivo": "archivos",
+    "reproducir_musica_aeri": "musica",
+    "control_aeri": "musica",
+    "ajustar_volumen": "audio",
+    "activar_escena": "escenas",
+    "deshacer_escena": "escenas",
+    "leer_contexto_escritorio": "escritorio",
+    "estado_sistema": "sistema",
+}
+
+
+def _nombre_tool_item(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return str((item.get("function") or {}).get("name") or "")
+    return str(getattr(item, "nombre", "") or "")
+
+
+def _familias_agenticas_en_tools(tools_tema: Optional[Sequence[Any]]) -> set[str]:
+    if not tools_tema:
+        return set()
+    familias: set[str] = set()
+    for item in tools_tema:
+        nombre = _nombre_tool_item(item)
+        familia = _MAPA_FAMILIA_TOOL_AGENTICA.get(nombre)
+        if familia:
+            familias.add(familia)
+    return familias
 
 _RE_CODE_FENCE = re.compile(r"```[\s\S]*?```")
 _RE_JSON_OBJ = re.compile(r"\{[^{}]*:[^{}]*\}")
@@ -196,18 +246,14 @@ def requiere_modo_agente(
         return bool(_PATRON_TAREA_COMPUESTA.search(norm))
     if _PATRON_TAREA_COMPUESTA.search(norm):
         return True
-    if re.search(r"\b(?:mas\s+reciente|ultim[oa]s?|recientes?)\b", norm):
+    if _PATRON_ACCION_SOBRE_BUSQUEDA.search(norm):
+        return True
+    if len(_familias_agenticas_en_tools(tools_tema)) >= 2:
         return True
     if tools_tema:
-        for item in tools_tema:
-            if isinstance(item, str):
-                nombre = item
-            elif isinstance(item, dict):
-                nombre = str((item.get("function") or {}).get("name") or "")
-            else:
-                nombre = str(getattr(item, "nombre", "") or "")
-            if nombre in TOOLS_AGENTICAS:
-                return True
+        nombres_tema = {_nombre_tool_item(item) for item in tools_tema}
+        if "mover_archivo" in nombres_tema and _PATRON_ORGANIZAR_MOVER.search(norm):
+            return True
     return False
 
 

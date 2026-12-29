@@ -214,6 +214,12 @@ def validar_deeplink_youtube(url: str) -> str:
         raise ValueError(f"Esquema no permitido ({parsed.scheme!r}): solo se permite 'https://'.")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URL bloqueada: no se permiten credenciales.")
+    if parsed.port not in (None, 443):
+        raise ValueError(f"Puerto no permitido en deep-link: {parsed.port!r}.")
+    if parsed.params != "":
+        raise ValueError("Parámetros de ruta no permitidos en deep-link.")
+    if parsed.fragment != "":
+        raise ValueError("Fragmento no permitido en deep-link.")
 
     host = (parsed.hostname or "").lower()
     if host not in _HOSTS_DEEPLINK_PERMITIDOS:
@@ -225,12 +231,36 @@ def validar_deeplink_youtube(url: str) -> str:
         raise ValueError("Ruta inválida en deep-link.")
 
     if host == "youtu.be":
+        if parsed.query != "":
+            raise ValueError("Parámetros de consulta no permitidos para youtu.be.")
         if not _PATRON_ID_YOUTU_BE.fullmatch(ruta):
             raise ValueError("Ruta inválida para youtu.be: se esperaba /<id>.")
     else:
-        if ruta not in ("/watch", "/playlist") and not re.fullmatch(
-            r"/browse/[A-Za-z0-9_-]{2,64}", ruta
-        ):
+        if ruta == "/watch":
+            pares = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            params: dict[str, str] = {}
+            for k, val in pares:
+                if k in params or k not in ("v", "list"):
+                    raise ValueError(f"Parámetro de consulta no permitido en /watch: {k!r}.")
+                params[k] = val
+            vid = params.get("v", "")
+            if not vid or not _PATRON_VIDEO_ID.fullmatch(vid):
+                raise ValueError("Parámetro 'v' inválido o faltante en /watch.")
+            if "list" in params:
+                pid = params["list"]
+                if not pid or not _PATRON_PLAYLIST_ID.fullmatch(pid):
+                    raise ValueError("Parámetro 'list' inválido en /watch.")
+        elif ruta == "/playlist":
+            pares = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            if len(pares) != 1 or pares[0][0] != "list":
+                raise ValueError("Ruta /playlist requiere únicamente el parámetro 'list'.")
+            pid = pares[0][1]
+            if not pid or not _PATRON_PLAYLIST_ID.fullmatch(pid):
+                raise ValueError("Parámetro 'list' inválido en /playlist.")
+        elif re.fullmatch(r"/browse/[A-Za-z0-9_-]{2,64}", ruta):
+            if parsed.query != "":
+                raise ValueError("Parámetros de consulta no permitidos para /browse/.")
+        else:
             raise ValueError(f"Ruta no permitida para {host}: {ruta!r}.")
 
     return limpia
@@ -1094,7 +1124,14 @@ def _extraer_item_web_remix(item: Mapping[str, Any], cat_estante: str) -> Option
 
     url: Optional[str] = None
     if vid is not None:
-        url = f"https://music.youtube.com/watch?v={vid}"
+        if (
+            pid is not None
+            and pid.startswith(("PL", "OLAK", "RD"))
+            and _PATRON_PLAYLIST_ID.fullmatch(pid)
+        ):
+            url = f"https://music.youtube.com/watch?v={vid}&list={pid}"
+        else:
+            url = f"https://music.youtube.com/watch?v={vid}"
     elif pid is not None and pid.startswith(("PL", "OLAK", "RD")):
         url = f"https://music.youtube.com/playlist?list={pid}"
     elif bid is not None and bid.startswith(("VL", "MPREb_")):
@@ -1103,7 +1140,7 @@ def _extraer_item_web_remix(item: Mapping[str, Any], cat_estante: str) -> Option
         url = f"https://music.youtube.com/playlist?list={bid}"
         if pid is None:
             pid = bid
-    elif pid is not None and _PATRON_PLAYLIST_ID.fullmatch(pid):
+    elif pid is not None and pid.startswith(("PL", "OLAK", "RD")) and _PATRON_PLAYLIST_ID.fullmatch(pid):
         url = f"https://music.youtube.com/playlist?list={pid}"
 
     if not url:
@@ -1204,12 +1241,8 @@ def _puntaje_item_web_remix(item: Mapping[str, Any], tipo: str) -> int:
             base = 0
         elif cat == "top" and vid:
             base = 1
-        elif cat in ("album", "playlist"):
-            base = 2
-        elif cat == "video" and vid:
-            base = 3
         elif vid:
-            base = 3
+            base = 2
         else:
             base = 4
     return base + penalizacion_fan
@@ -1558,6 +1591,76 @@ def reproducir_musica_aeri(
     elegido = resultados[0]
     video_id = elegido.get("video_id")
     titulo = elegido.get("title") or texto
+    url_reproduccion = elegido["url"]
+    es_busqueda_playlist = tipo == "playlist" or "playlist" in texto.lower()
+
+    if not encolar and not es_busqueda_playlist:
+        def _vid_valido(item: Mapping[str, Any]) -> Optional[str]:
+            cand = str(item.get("video_id") or "").strip()
+            return cand if cand and _PATRON_VIDEO_ID.fullmatch(cand) else None
+
+        def _es_fan_lyrics(item: Mapping[str, Any]) -> bool:
+            texto_chk = f"{item.get('title') or ''} {item.get('artist') or ''}".lower()
+            return any(p in texto_chk for p in _PALABRAS_FAN_LYRICS)
+
+        def _elegir_con_video(
+            lista: Sequence[Mapping[str, Any]],
+            *,
+            solo_oficial: bool = False,
+        ) -> Optional[dict[str, Any]]:
+            con_vid = [r for r in lista if _vid_valido(r) is not None]
+            if not con_vid:
+                return None
+            oficial = next((r for r in con_vid if not _es_fan_lyrics(r)), None)
+            if oficial is not None:
+                return dict(oficial)
+            if solo_oficial:
+                return None
+            return dict(con_vid[0])
+
+        elegido_vid = _elegir_con_video(resultados, solo_oficial=True)
+        if elegido_vid is None:
+            resultados_fallback = buscar_musica_ytm(
+                texto,
+                tipo="cancion",
+                limite=3,
+                timeout_s=timeout_s,
+                client_factory=client_factory,
+            )
+            elegido_vid = _elegir_con_video(resultados_fallback)
+            if elegido_vid is None:
+                elegido_vid = _elegir_con_video(resultados)
+
+        if elegido_vid is not None:
+            elegido = elegido_vid
+            video_id = _vid_valido(elegido_vid)
+            titulo = elegido.get("title") or texto
+            pid_propio = str(elegido.get("playlist_id") or "").strip()
+            if (
+                pid_propio
+                and pid_propio.startswith(("PL", "OLAK", "RD"))
+                and _PATRON_PLAYLIST_ID.fullmatch(pid_propio)
+            ):
+                url_cand = f"https://music.youtube.com/watch?v={video_id}&list={pid_propio}"
+                try:
+                    url_reproduccion = validar_deeplink_youtube(url_cand)
+                except ValueError:
+                    url_reproduccion = validar_deeplink_youtube(
+                        f"https://music.youtube.com/watch?v={video_id}"
+                    )
+            else:
+                url_elegida = str(elegido.get("url") or "")
+                if f"watch?v={video_id}" in url_elegida:
+                    try:
+                        url_reproduccion = validar_deeplink_youtube(url_elegida)
+                    except ValueError:
+                        url_reproduccion = validar_deeplink_youtube(
+                            f"https://music.youtube.com/watch?v={video_id}"
+                        )
+                else:
+                    url_reproduccion = validar_deeplink_youtube(
+                        f"https://music.youtube.com/watch?v={video_id}"
+                    )
 
     if encolar and video_id:
         res_enq = ejecutar_comando_aeri(
@@ -1578,12 +1681,30 @@ def reproducir_musica_aeri(
             )
         return res_enq
 
-    res_open = iniciar_aeri(elegido["url"], _subprocess=_subprocess)
+    if encolar:
+        return Resultado(
+            ok=False,
+            mensaje=f"No encontré un tema encolable para '{texto}'.",
+            evidencia={"consulta": texto, "tipo": tipo, "encolar": True},
+            estado=EstadoResultado.FAILURE,
+        )
+
+    res_open = iniciar_aeri(url_reproduccion, _subprocess=_subprocess)
     if not res_open.ok:
         return res_open
+    evidencia_out: dict[str, Any] = {
+        "elegido": elegido,
+        "resultados": resultados,
+        "url_reproduccion": url_reproduccion,
+    }
+    if not video_id and "/playlist?list=" in str(url_reproduccion):
+        evidencia_out["auto_play_confirmado"] = False
+        mensaje_out = f"Abrí la lista '{titulo}' en Aeri. Dale a reproducir si no inicia sola."
+    else:
+        mensaje_out = f"Reproduciendo '{titulo}' en Aeri."
     return Resultado(
         ok=True,
-        mensaje=f"Reproduciendo '{titulo}' en Aeri.",
-        evidencia={"elegido": elegido, "resultados": resultados},
+        mensaje=mensaje_out,
+        evidencia=evidencia_out,
         estado=EstadoResultado.SUCCESS,
     )
