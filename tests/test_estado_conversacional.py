@@ -216,7 +216,7 @@ class TestEstadoConversacionalU44(unittest.IsolatedAsyncioTestCase):
 
     def test_03_catalogo_exhaustivo_43_comandos_y_clasificacion(self):
         todos = COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS
-        self.assertEqual(len(todos), 52)
+        self.assertEqual(len(todos), 51)
         self.assertTrue(COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_INFORMATIVOS))
         self.assertTrue(COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_OPERATIVOS))
         self.assertTrue(COMANDOS_INFORMATIVOS.isdisjoint(COMANDOS_OPERATIVOS))

@@ -143,9 +143,9 @@ class TestDiscriminacionAperturaYCierre(unittest.TestCase):
 
 
 class TestBusquedasExplicitasYActualidad(unittest.TestCase):
-    """Verifica que búsquedas explícitas y consultas de actualidad conservan buscar_en_web."""
+    """Verifica que mientras buscar_en_web está deshabilitada (U-6.1 -> U-6.6), no se envía."""
 
-    def test_busquedas_explicitas_y_de_actualidad_reciben_buscar_en_web(self):
+    def test_busquedas_explicitas_y_de_actualidad_sin_buscar_en_web(self):
         consultas = [
             # Búsqueda explícita
             "busca información sobre albert einstein",
@@ -163,10 +163,10 @@ class TestBusquedasExplicitasYActualidad(unittest.TestCase):
         for c in consultas:
             with self.subTest(consulta=c):
                 recibidas = nombres_tools(c)
-                self.assertIn(
+                self.assertNotIn(
                     "buscar_en_web",
                     recibidas,
-                    f"La consulta '{c}' debió recibir 'buscar_en_web'."
+                    f"buscar_en_web debe permanecer deshabilitada hasta U-6.6 para '{c}'."
                 )
                 self.assertNotIn(
                     "abrir_aplicacion",
@@ -210,14 +210,14 @@ class TestPreguntasReflexivasSinHerramientasModificadoras(unittest.TestCase):
 
 class TestConservacionParametrosYEnumsEsquemas(unittest.TestCase):
     def test_total_herramientas_y_nombres(self):
-        self.assertEqual(len(ms.tools), 28)
+        self.assertEqual(len(ms.tools), 26)
         nombres = {t["function"]["name"] for t in ms.tools}
         esperados = {
             "ajustar_volumen", "cerrar_aplicacion", "control_multimedia", "info_cancion",
             "control_energia", "reiniciar_servidor", "cerrar_todo", "reporte_clima",
-            "estado_sistema", "tomar_captura", "buscar_en_web", "abrir_aplicacion",
+            "estado_sistema", "tomar_captura", "abrir_aplicacion",
             "mover_ventana", "cambiar_escritorio", "controlar_bluetooth", "conectar_bluetooth",
-            "desconectar_bluetooth", "actualizar_sistema", "verificar_actualizaciones",
+            "desconectar_bluetooth", "verificar_actualizaciones",
             "abrir_radio_musica", "abrir_pestanas_busqueda", "analizar_pantalla",
             "agregar_recado", "ver_recados", "borrar_recado", "ver_agenda",
             "crear_evento", "mostrar_avatar"
@@ -231,7 +231,8 @@ class TestConservacionParametrosYEnumsEsquemas(unittest.TestCase):
         self.assertEqual(tools_dict["control_energia"]["parameters"]["properties"]["accion"]["enum"], ["apagar", "reiniciar"])
         self.assertEqual(tools_dict["reporte_clima"]["parameters"]["properties"]["dia"]["enum"], ["ahora", "hoy", "mañana", "pasado mañana"])
         self.assertEqual(tools_dict["controlar_bluetooth"]["parameters"]["properties"]["accion"]["enum"], ["encender", "apagar"])
-        self.assertEqual(tools_dict["conectar_bluetooth"]["parameters"]["properties"]["dispositivo"]["enum"], list(ms.DISPOSITIVOS_BLUETOOTH))
+        self.assertNotIn("enum", tools_dict["conectar_bluetooth"]["parameters"]["properties"]["dispositivo"])
+        self.assertNotIn("enum", tools_dict["desconectar_bluetooth"]["parameters"]["properties"]["dispositivo"])
         self.assertEqual(tools_dict["abrir_pestanas_busqueda"]["parameters"]["properties"]["tipo"]["enum"], ["general", "papers", "imagenes"])
         self.assertEqual(tools_dict["mostrar_avatar"]["parameters"]["properties"]["accion"]["enum"], ["mostrar", "esconder"])
 
@@ -240,7 +241,6 @@ class TestConservacionParametrosYEnumsEsquemas(unittest.TestCase):
         self.assertEqual(tools_dict["abrir_aplicacion"]["parameters"]["required"], ["app_name"])
         self.assertEqual(tools_dict["mover_ventana"]["parameters"]["required"], ["app_name", "escritorio"])
         self.assertEqual(tools_dict["cambiar_escritorio"]["parameters"]["required"], ["escritorio"])
-        self.assertEqual(tools_dict["buscar_en_web"]["parameters"]["required"], ["consulta"])
         self.assertEqual(tools_dict["crear_evento"]["parameters"]["required"], ["titulo", "fecha"])
 
 
@@ -932,7 +932,7 @@ class TestStage33ComportamientoConversacional(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cmd, [])
 
         tools = ms.tools_necesarias("Si apago el PC con comandos, ¿se guardan mis pestañas?")
-        self.assertEqual([t["function"]["name"] for t in tools], ["buscar_en_web"])
+        self.assertEqual(tools, [])
         self.assertIsNone(ms.memoria_contexto.obtener_confirmacion("pc"))
 
     async def test_T33_ADV_02_orden_negada_bloqueo_triple_capa(self):
@@ -940,7 +940,7 @@ class TestStage33ComportamientoConversacional(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ms.router_local("No abras Steam"), [])
 
         tools = ms.tools_necesarias("No abras Steam")
-        self.assertEqual([t["function"]["name"] for t in tools], ["buscar_en_web"])
+        self.assertEqual(tools, [])
 
         call_mock = mock.MagicMock()
         call_mock.id = "call_mock_steam"

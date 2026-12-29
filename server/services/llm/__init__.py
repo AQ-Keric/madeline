@@ -18,6 +18,7 @@ from .base import (
     LLMToolChoiceMode,
     LLMToolDefinition,
     LLMUsage,
+    RespuestaVisionTexto,
 )
 from .coordinator import (
     EstadoEndpoint,
@@ -58,6 +59,7 @@ __all__ = [
     "LLMToolChoice",
     "LLMToolChoiceMode",
     "LLMUsage",
+    "RespuestaVisionTexto",
     "clasificar_error_metrica",
     "registrar_metrica_llm",
     "resolver_ruta_metricas",

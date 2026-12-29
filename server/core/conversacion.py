@@ -90,7 +90,6 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
     "abrir_pestanas_busqueda",
     "abrir_radio_musica",
     "activar_escena",
-    "actualizar_sistema",
     "agregar_recado",
     "ajustar_volumen",
     "bluetooth",
@@ -126,7 +125,7 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_INFORMATIVOS)
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_OPERATIVOS)
 assert COMANDOS_INFORMATIVOS.isdisjoint(COMANDOS_OPERATIVOS)
-assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 52
+assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 51
 
 PATRON_CONFIRMAR = re.compile(
     r"\b(s[ií]|confirmo|dale|procede|afirmativo|adelante|hazlo|hágalo|hagalo)\b",
@@ -154,7 +153,7 @@ def calcular_edad(timestamp: float, ahora: Optional[float] = None) -> float:
 
 
 def clasificar_naturaleza_comando(comando: str) -> NaturalezaComando:
-    """Clasifica un comando según el catálogo canónico de 52 comandos."""
+    """Clasifica un comando según el catálogo canónico de 51 comandos."""
     if comando in COMANDOS_CONTROL_CONFIRMACION:
         return NaturalezaComando.CONTROL_CONFIRMACION
     if comando in COMANDOS_INFORMATIVOS:
@@ -980,26 +979,12 @@ class GestorEstadoConversacional:
 
             if comando == "info_cancion":
                 self._procesar_entidad_cancion(canal, str(res_norm), ahora)
-            elif naturaleza == NaturalezaComando.OPERATIVO and res_norm.estado == EstadoResultado.SUCCESS:
-                if comando == "mover_ventana" and isinstance(res_norm.evidencia, Mapping) and res_norm.evidencia.get("address"):
-                    address = str(res_norm.evidencia["address"])
-                    valor_ventana = str(args_copia.get("app_name") or args_copia.get("ventana") or address)
-                    meta: dict[str, Any] = {"address": address}
-                    if "escritorio" in res_norm.evidencia:
-                        meta["escritorio"] = res_norm.evidencia["escritorio"]
-                    elif "escritorio" in args_copia:
-                        meta["escritorio"] = args_copia["escritorio"]
-                    if "clase" in res_norm.evidencia:
-                        meta["clase"] = str(res_norm.evidencia["clase"])
-                    self.registrar_entidad(
-                        canal,
-                        "ventana",
-                        valor_ventana,
-                        meta,
-                        ttl_s=self.politica.ttl_entidad_activa_s,
-                        timestamp=ahora,
-                    )
-                elif comando == "abrir_aplicacion" and res_norm.ok:
+            elif naturaleza == NaturalezaComando.OPERATIVO:
+                if (
+                    comando == "abrir_aplicacion"
+                    and res_norm.ok
+                    and res_norm.estado in (EstadoResultado.SUCCESS, EstadoResultado.PENDING)
+                ):
                     app_name = str(args_copia.get("app_name") or args_copia.get("aplicacion") or "").strip()
                     if app_name:
                         self.registrar_entidad(
@@ -1010,8 +995,27 @@ class GestorEstadoConversacional:
                             ttl_s=self.politica.ttl_entidad_activa_s,
                             timestamp=ahora,
                         )
-                elif comando == "cerrar_aplicacion" and res_norm.ok:
-                    self.limpiar_entidad(canal, "aplicacion")
+                elif res_norm.estado == EstadoResultado.SUCCESS:
+                    if comando == "mover_ventana" and isinstance(res_norm.evidencia, Mapping) and res_norm.evidencia.get("address"):
+                        address = str(res_norm.evidencia["address"])
+                        valor_ventana = str(args_copia.get("app_name") or args_copia.get("ventana") or address)
+                        meta: dict[str, Any] = {"address": address}
+                        if "escritorio" in res_norm.evidencia:
+                            meta["escritorio"] = res_norm.evidencia["escritorio"]
+                        elif "escritorio" in args_copia:
+                            meta["escritorio"] = args_copia["escritorio"]
+                        if "clase" in res_norm.evidencia:
+                            meta["clase"] = str(res_norm.evidencia["clase"])
+                        self.registrar_entidad(
+                            canal,
+                            "ventana",
+                            valor_ventana,
+                            meta,
+                            ttl_s=self.politica.ttl_entidad_activa_s,
+                            timestamp=ahora,
+                        )
+                    elif comando == "cerrar_aplicacion" and res_norm.ok:
+                        self.limpiar_entidad(canal, "aplicacion")
 
             self._registrar_objetos_desde_resultado(canal, comando, args_copia, res_norm, ahora)
 
@@ -1051,6 +1055,33 @@ class GestorEstadoConversacional:
                 self._procesar_entidad_cancion(canal, str(resultado), ahora)
             res_norm = resultado if isinstance(resultado, Resultado) else normalizar_resultado(resultado, nombre_tool)
             args_dict = args if isinstance(args, Mapping) else {}
+            if (
+                nombre_tool == "abrir_aplicacion"
+                and res_norm.ok
+                and res_norm.estado in (EstadoResultado.SUCCESS, EstadoResultado.PENDING)
+            ):
+                ev_map = res_norm.evidencia if isinstance(res_norm.evidencia, Mapping) else {}
+                app_name = str(
+                    args_dict.get("app_name")
+                    or args_dict.get("aplicacion")
+                    or ev_map.get("app_name")
+                    or ""
+                ).strip()
+                if app_name:
+                    self.registrar_entidad(
+                        canal,
+                        "aplicacion",
+                        app_name,
+                        {},
+                        ttl_s=self.politica.ttl_entidad_activa_s,
+                        timestamp=ahora,
+                    )
+            elif (
+                nombre_tool == "cerrar_aplicacion"
+                and res_norm.ok
+                and res_norm.estado == EstadoResultado.SUCCESS
+            ):
+                self.limpiar_entidad(canal, "aplicacion")
             self._registrar_objetos_desde_resultado(canal, nombre_tool, args_dict, res_norm, ahora)
 
     def fijar_confirmacion(

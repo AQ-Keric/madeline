@@ -217,12 +217,16 @@ class TestIntencionesDesambiguacionU45(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual({pend.opciones[0].comando, pend.opciones[1].comando}, {cmd1, cmd2})
                     self.assertIn("contradictorias", resp.response.lower())
 
-                    # Elegir primera opción ejecuta solo esa.
+                    # Elegir primera opción ejecuta solo esa (o pide confirmación F-01 si es destructiva).
                     await ms.procesar_mensaje(ms.ChatRequest(message="1"), origen="pc")
                     exec_local.assert_awaited_once()
                     ejecutados = exec_local.await_args.args[0]
                     self.assertEqual(len(ejecutados), 1)
-                    self.assertEqual(ejecutados[0][0], pend.opciones[0].comando)
+                    if pend.opciones[0].comando in ("cerrar_aplicacion", "cerrar_todo", "energia", "control_energia"):
+                        self.assertEqual(ejecutados[0][0], "confirmar_accion")
+                        self.assertNotIn(ejecutados[0][0], ("cerrar_aplicacion", "cerrar_todo", "energia", "control_energia"))
+                    else:
+                        self.assertEqual(ejecutados[0][0], pend.opciones[0].comando)
 
     async def test_05_objetivos_destinos_faltantes_y_apaga_ambiguo_seguro(self):
         with mock.patch.object(ms, "procesar_salida_de_voz", mock.AsyncMock(return_value=None)):

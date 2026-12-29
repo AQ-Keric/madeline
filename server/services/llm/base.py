@@ -49,6 +49,26 @@ class LLMUsage:
                 )
 
 
+class RespuestaVisionTexto(str):
+    """Subclase inmutable de str que transporta metadatos LLMUsage de visión sin estado global."""
+
+    _usage: Optional[LLMUsage]
+
+    def __new__(cls, texto: str, usage: Optional[LLMUsage] = None) -> "RespuestaVisionTexto":
+        if usage is not None and not isinstance(usage, LLMUsage):
+            raise LLMValidationError(
+                f"El atributo 'usage' de RespuestaVisionTexto debe ser LLMUsage o None, "
+                f"recibido: {type(usage).__name__}."
+            )
+        inst = super().__new__(cls, texto)
+        inst._usage = usage
+        return inst
+
+    @property
+    def usage(self) -> Optional[LLMUsage]:
+        return self._usage
+
+
 @dataclass
 class LLMToolCall:
     """Representación normalizada de una llamada a herramienta generada por el LLM."""

@@ -18,7 +18,7 @@ import math
 import os
 import re
 import threading
-from typing import Any, Optional, Union
+from typing import Any, Mapping, Optional, Union
 from urllib.parse import quote, quote_plus, urlparse
 
 import httpx
@@ -34,6 +34,7 @@ from ..base import (
     LLMToolChoiceMode,
     LLMToolDefinition,
     LLMUsage,
+    RespuestaVisionTexto,
 )
 from ..exceptions import (
     LLMConfigurationError,
@@ -93,6 +94,32 @@ class GeminiPerfil(str, Enum):
     FAST = "fast"
     AGENT = "agent"
     VISION = "vision"
+
+
+def _extraer_usage_metadata(data: Mapping[str, Any]) -> Optional[LLMUsage]:
+    """Extrae contadores de tokens desde usageMetadata de Gemini API."""
+    usage_meta = data.get("usageMetadata")
+    if not isinstance(usage_meta, Mapping):
+        return None
+
+    def _leer_tok(clave: str) -> Optional[int]:
+        val = usage_meta.get(clave)
+        return val if type(val) is int and val >= 0 else None
+
+    p_tok = _leer_tok("promptTokenCount")
+    o_tok = _leer_tok("candidatesTokenCount")
+    c_tok = _leer_tok("cachedContentTokenCount")
+    th_tok = _leer_tok("thoughtsTokenCount")
+    t_tok = _leer_tok("totalTokenCount")
+    if any(v is not None for v in (p_tok, o_tok, c_tok, th_tok, t_tok)):
+        return LLMUsage(
+            prompt_tokens=p_tok,
+            output_tokens=o_tok,
+            cached_tokens=c_tok,
+            thought_tokens=th_tok,
+            total_tokens=t_tok,
+        )
+    return None
 
 
 def _limpiar_texto_para_voz(texto: str) -> str:
@@ -1087,26 +1114,7 @@ class GeminiProvider(LLMProvider):
         ):
             partes_raw_resp = copy.deepcopy(parts)
 
-        usage_obj: Optional[LLMUsage] = None
-        usage_meta = data.get("usageMetadata")
-        if isinstance(usage_meta, dict):
-            def _leer_tok(clave: str) -> Optional[int]:
-                val = usage_meta.get(clave)
-                return val if type(val) is int and val >= 0 else None
-
-            p_tok = _leer_tok("promptTokenCount")
-            o_tok = _leer_tok("candidatesTokenCount")
-            c_tok = _leer_tok("cachedContentTokenCount")
-            th_tok = _leer_tok("thoughtsTokenCount")
-            t_tok = _leer_tok("totalTokenCount")
-            if any(v is not None for v in (p_tok, o_tok, c_tok, th_tok, t_tok)):
-                usage_obj = LLMUsage(
-                    prompt_tokens=p_tok,
-                    output_tokens=o_tok,
-                    cached_tokens=c_tok,
-                    thought_tokens=th_tok,
-                    total_tokens=t_tok,
-                )
+        usage_obj = _extraer_usage_metadata(data)
 
         return LLMResponse(
             texto=texto,
@@ -1298,4 +1306,5 @@ class GeminiProvider(LLMProvider):
             if isinstance(txt, str):
                 textos.append(txt)
 
-        return _limpiar_respuesta_vision("\n".join(textos))
+        usage_obj = _extraer_usage_metadata(data)
+        return RespuestaVisionTexto(_limpiar_respuesta_vision("\n".join(textos)), usage=usage_obj)

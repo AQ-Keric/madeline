@@ -944,7 +944,7 @@ class TestEstadoSistemaYCatalogo48(unittest.TestCase):
 
     def test_tools_necesarias_y_clasificacion_48_comandos(self):
         todos = COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS
-        self.assertEqual(len(todos), 52)
+        self.assertEqual(len(todos), 51)
         self.assertEqual(clasificar_naturaleza_comando("buscar_archivos_recientes"), NaturalezaComando.INFORMATIVO)
         self.assertEqual(clasificar_naturaleza_comando("leer_contexto_escritorio"), NaturalezaComando.INFORMATIVO)
         self.assertEqual(clasificar_naturaleza_comando("abrir_archivo"), NaturalezaComando.OPERATIVO)
@@ -959,10 +959,10 @@ class TestEstadoSistemaYCatalogo48(unittest.TestCase):
             <= nombres("búscame el archivo pdf en descargas")
         )
         self.assertIn("leer_contexto_escritorio", nombres("lee lo que copie en el portapapeles"))
-        self.assertEqual(nombres("¿cómo abro un archivo pdf?"), {"buscar_en_web"})
+        self.assertEqual(nombres("¿cómo abro un archivo pdf?"), set())
         self.assertEqual(nombres("¿qué es un archivo pdf?"), set())
-        self.assertEqual(nombres("no quiero deshacer el movimiento del archivo"), {"buscar_en_web"})
-        self.assertEqual(nombres("para qué sirve una mandarina"), {"buscar_en_web"})
+        self.assertEqual(nombres("no quiero deshacer el movimiento del archivo"), set())
+        self.assertEqual(nombres("para qué sirve una mandarina"), set())
         for frase in (
             "cuánto tiempo falta para abril",
             "una rama del árbol",
@@ -1005,8 +1005,8 @@ class TestEstadoSistemaYCatalogo48(unittest.TestCase):
                 self.assertTrue(tools_archivos <= nombres(frase), nombres(frase))
 
         self.assertEqual(nombres("¿qué es una iso?"), set())
-        self.assertEqual(nombres("¿cómo abro un archivo zip?"), {"buscar_en_web"})
-        self.assertEqual(nombres("no abras el instalador"), {"buscar_en_web"})
+        self.assertEqual(nombres("¿cómo abro un archivo zip?"), set())
+        self.assertEqual(nombres("no abras el instalador"), set())
 
 
 if __name__ == "__main__":

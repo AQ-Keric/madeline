@@ -87,6 +87,7 @@ from services.llm import (
     LLMToolCallRejectionError,
     LLMToolChoice,
     LLMToolDefinition,
+    LLMUsage,
     OllamaProvider,
     clasificar_error_metrica,
     registrar_metrica_llm,
@@ -1388,34 +1389,6 @@ def gestor_paquetes_disponible() -> str:
     return "pacman"
 
 
-def actualizar_sistema() -> str:
-    """Dispara la actualización completa del sistema — el equivalente
-    por voz al botón de actualizar de CachyOS. La corre en una
-    terminal aparte (con --hold, para que no se cierre sola) en vez
-    de en background silencioso, porque:
-    1. sudo puede pedir contraseña, y necesita una terminal interactiva.
-    2. el usuario puede querer ver qué se está actualizando o si algo
-       falla, en vez de enterarse recién cuando termina."""
-    try:
-        gestor = gestor_paquetes_disponible()
-        terminal = DICCIONARIO_APPS.get("terminal", "kitty")
-
-        comando = (
-            "sudo pacman -Syu" if gestor == "pacman"
-            else f"{gestor} -Syu"
-        )
-
-        subprocess.Popen([terminal, "--hold", "-e", "bash", "-c", comando])
-
-        return (
-            f"Actualización del sistema iniciada con {gestor} en una "
-            f"terminal aparte. Puede que te pida tu contraseña."
-        )
-
-    except Exception as e:
-        return f"No pude iniciar la actualización: {e}"
-
-
 def verificar_actualizaciones() -> str:
     """Cuenta cuántos paquetes tienen actualización pendiente, SIN
     aplicarlas — para responder '¿tengo actualizaciones pendientes?'
@@ -1838,12 +1811,15 @@ async def analizar_pantalla(pregunta: str) -> Resultado:
                 pregunta=pregunta,
                 model=modelo_vision,
             )
+            usage_raw = getattr(texto_respuesta, "usage", None)
+            usage_vision = usage_raw if isinstance(usage_raw, LLMUsage) else None
+            texto_respuesta = str(texto_respuesta)
             registrar_metrica_llm(
                 proveedor=prov.nombre,
                 perfil="vision",
                 modelo=str(modelo_vision or ""),
                 latencia_ms=(time.perf_counter() - t0_vision) * 1000.0,
-                usage=None,
+                usage=usage_vision,
                 finish_reason="stop" if texto_respuesta else "empty",
                 num_tool_calls=0,
                 pasos_agente=1,
@@ -2168,13 +2144,152 @@ def abrir_pestanas_busqueda(consulta: str, tipo: str = "general") -> str:
     return f"Abrí {len(urls)} pestañas con resultados sobre {consulta}."
 
 
+_PATRON_MAC_BT = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+_PATRON_BT_BLOQUEO = re.compile(
+    r"\b(?:soft|hard)\s+blocked:\s*yes\b"
+    r"|\bblocked:\s*yes\b"
+    r"|\borg\.bluez\.error\.blocked\b"
+    r"|\brfkill\s+(?:soft|hard)\s+blocked\b"
+    r"|\bblocked\s+by\s+rfkill\b"
+)
+
+
 def limpiar_ansi(texto: str) -> str:
     """Elimina secuencias de escape ANSI de salidas de terminal."""
     return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", texto).strip()
 
 
+def _salida_bluetoothctl(res: Any) -> str:
+    """Combina stdout y stderr (str o bytes) de bluetoothctl limpiando escapes ANSI."""
+    partes: list[str] = []
+    for attr in ("stdout", "stderr"):
+        val = getattr(res, attr, None)
+        if isinstance(val, str) and val.strip():
+            partes.append(val)
+        elif isinstance(val, bytes) and val.strip():
+            partes.append(val.decode("utf-8", errors="replace"))
+    return limpiar_ansi("\n".join(partes))
+
+
+def _mensaje_error_adaptador_bt(salida: str, *, ignorar_apagado: bool = False) -> Optional[str]:
+    low = (salida or "").lower()
+    if "no default controller" in low:
+        return "No hay adaptador Bluetooth disponible en el sistema."
+    if _PATRON_BT_BLOQUEO.search(low):
+        return "El adaptador Bluetooth está bloqueado por rfkill o por software."
+    if not ignorar_apagado and re.search(r"\bpowered:\s*no\b", low):
+        return "El adaptador Bluetooth está apagado. Enciéndelo primero."
+    return None
+
+
+def verificar_adaptador_bluetooth(timeout: float = 3.0) -> tuple[Optional[bool], str]:
+    """Comprueba el estado del adaptador Bluetooth vía bluetoothctl show."""
+    try:
+        res = subprocess.run(
+            ["bluetoothctl", "show"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return False, "No encontré bluetoothctl instalado en el sistema."
+    except subprocess.TimeoutExpired:
+        return None, ""
+    except Exception:
+        return None, ""
+
+    salida = _salida_bluetoothctl(res)
+    err_msg = _mensaje_error_adaptador_bt(salida)
+    if err_msg is not None:
+        return False, err_msg
+    if "powered: yes" in salida.lower():
+        return True, ""
+    return None, ""
+
+
+def listar_dispositivos_bluetooth_emparejados(timeout: float = 3.0) -> list[tuple[str, str]]:
+    """Lista dispositivos emparejados vía bluetoothctl devices Paired (fallback paired-devices)."""
+    for cmd in (
+        ["bluetoothctl", "devices", "Paired"],
+        ["bluetoothctl", "paired-devices"],
+    ):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except Exception:
+            continue
+        if getattr(res, "returncode", 1) != 0:
+            continue
+        salida = _salida_bluetoothctl(res)
+        encontrados: list[tuple[str, str]] = []
+        for linea in salida.splitlines():
+            m = re.match(r"^\s*Device\s+(\S+)\s+(.+?)\s*$", linea)
+            if not m:
+                continue
+            mac, nombre = m.group(1).strip(), m.group(2).strip()
+            if mac.startswith("-") or not _PATRON_MAC_BT.fullmatch(mac):
+                continue
+            if nombre:
+                encontrados.append((mac.upper(), nombre))
+        return encontrados
+    return []
+
+
+def resolver_dispositivo_bluetooth(dispositivo: str) -> tuple[Optional[str], str, Optional[str]]:
+    """Resuelve un dispositivo Bluetooth en DISPOSITIVOS_BLUETOOTH o entre los emparejados."""
+    raw = (dispositivo or "").strip()
+    if not raw or raw.startswith("-"):
+        return None, raw, f"Nombre de dispositivo Bluetooth inválido: '{dispositivo}'."
+
+    clave_low = raw.lower()
+    clave_norm = quitar_tildes(clave_low)
+    for alias, mac in DISPOSITIVOS_BLUETOOTH.items():
+        if alias.lower() == clave_low or quitar_tildes(alias.lower()) == clave_norm:
+            if not isinstance(mac, str) or not _PATRON_MAC_BT.fullmatch(mac):
+                return None, raw, f"La dirección MAC configurada para '{alias}' es inválida."
+            return mac, raw, None
+
+    emparejados = listar_dispositivos_bluetooth_emparejados()
+    exactos = [
+        (mac, nombre)
+        for mac, nombre in emparejados
+        if quitar_tildes(nombre.lower()) == clave_norm
+    ]
+    if len(exactos) == 1:
+        return exactos[0][0], exactos[0][1], None
+    if len(exactos) > 1:
+        opciones = ", ".join(n for _, n in exactos[:5])
+        return (
+            None,
+            raw,
+            f"Encontré varios dispositivos Bluetooth llamados '{raw}': {opciones}. Especifica cuál.",
+        )
+
+    parciales = [
+        (mac, nombre)
+        for mac, nombre in emparejados
+        if clave_norm in quitar_tildes(nombre.lower())
+    ]
+    if len(parciales) == 1:
+        return parciales[0][0], parciales[0][1], None
+    if len(parciales) > 1:
+        opciones = ", ".join(n for _, n in parciales[:5])
+        return (
+            None,
+            raw,
+            f"'{raw}' coincide con varios dispositivos emparejados: {opciones}. Sé más específico.",
+        )
+
+    return (
+        None,
+        raw,
+        f"No encontré el dispositivo Bluetooth '{raw}' en tus alias ni entre los emparejados.",
+    )
+
+
 def verificar_conexion_bluetooth(mac: str, timeout: float = 2.0) -> Optional[bool]:
     """Consulta a bluetoothctl info si el dispositivo figura Connected: yes."""
+    if not isinstance(mac, str) or not _PATRON_MAC_BT.fullmatch(mac):
+        return None
     try:
         res = subprocess.run(
             ["bluetoothctl", "info", mac],
@@ -2182,7 +2297,7 @@ def verificar_conexion_bluetooth(mac: str, timeout: float = 2.0) -> Optional[boo
             text=True,
             timeout=timeout,
         )
-        salida = limpiar_ansi(res.stdout)
+        salida = _salida_bluetoothctl(res)
         if "connected: yes" in salida.lower():
             return True
         if "connected: no" in salida.lower():
@@ -2196,10 +2311,19 @@ def controlar_bluetooth(accion: str) -> Resultado:
     """Enciende o apaga el adaptador Bluetooth (bluetoothctl/BlueZ)."""
     try:
         if accion == "encender":
-            subprocess.run(
+            res = subprocess.run(
                 ["bluetoothctl", "power", "on"],
-                check=True, timeout=10, capture_output=True,
+                check=True, timeout=10, capture_output=True, text=True,
             )
+            salida = _salida_bluetoothctl(res)
+            err_adapt = _mensaje_error_adaptador_bt(salida)
+            if err_adapt is not None:
+                return Resultado(
+                    ok=False,
+                    mensaje=err_adapt,
+                    evidencia={"accion": "encender", "salida": salida[:300]},
+                    estado=EstadoResultado.FAILURE,
+                )
             return Resultado(
                 ok=True,
                 mensaje="Bluetooth encendido.",
@@ -2208,10 +2332,19 @@ def controlar_bluetooth(accion: str) -> Resultado:
             )
 
         if accion == "apagar":
-            subprocess.run(
+            res = subprocess.run(
                 ["bluetoothctl", "power", "off"],
-                check=True, timeout=10, capture_output=True,
+                check=True, timeout=10, capture_output=True, text=True,
             )
+            salida = _salida_bluetoothctl(res)
+            err_adapt = _mensaje_error_adaptador_bt(salida, ignorar_apagado=True)
+            if err_adapt is not None:
+                return Resultado(
+                    ok=False,
+                    mensaje=err_adapt,
+                    evidencia={"accion": "apagar", "salida": salida[:300]},
+                    estado=EstadoResultado.FAILURE,
+                )
             return Resultado(
                 ok=True,
                 mensaje="Bluetooth apagado.",
@@ -2227,10 +2360,13 @@ def controlar_bluetooth(accion: str) -> Resultado:
         )
 
     except subprocess.CalledProcessError as e:
+        salida = _salida_bluetoothctl(e)
+        err_adapt = _mensaje_error_adaptador_bt(salida, ignorar_apagado=(accion == "apagar"))
+        detalle = err_adapt or salida or str(e)
         return Resultado(
             ok=False,
-            mensaje=f"Error controlando el Bluetooth: {e}",
-            evidencia={"error": str(e)},
+            mensaje=f"Error controlando el Bluetooth: {detalle}",
+            evidencia={"error": detalle[:300], "salida": salida[:300]},
             estado=EstadoResultado.FAILURE,
         )
     except FileNotFoundError:
@@ -2263,18 +2399,31 @@ DISPOSITIVOS_BLUETOOTH = {
 
 
 def conectar_bluetooth(dispositivo: str) -> Resultado:
-    """Conecta a un dispositivo Bluetooth ya emparejado previamente."""
-    mac = DISPOSITIVOS_BLUETOOTH.get(dispositivo.strip().lower())
+    """Conecta a un dispositivo Bluetooth emparejado (alias o bluetoothctl devices Paired)."""
+    adaptador_ok, err_adaptador = verificar_adaptador_bluetooth()
+    if adaptador_ok is False:
+        return Resultado(
+            ok=False,
+            mensaje=err_adaptador,
+            evidencia={"dispositivo": dispositivo, "adaptador_ok": False},
+            estado=EstadoResultado.FAILURE,
+        )
+
+    mac, nombre_mostrar, err_res = resolver_dispositivo_bluetooth(dispositivo)
 
     if not mac:
         return Resultado(
             ok=False,
-            mensaje=(
-                f"No tengo guardada la dirección de '{dispositivo}'. "
-                f"Emparejalo primero a mano con bluetoothctl y agregalo "
-                f"a DISPOSITIVOS_BLUETOOTH con su MAC (en minúscula)."
-            ),
+            mensaje=err_res or f"No encontré el dispositivo Bluetooth '{dispositivo}'.",
             evidencia={"dispositivo": dispositivo, "encontrado": False},
+            estado=EstadoResultado.FAILURE,
+        )
+
+    if not isinstance(mac, str) or not _PATRON_MAC_BT.fullmatch(mac):
+        return Resultado(
+            ok=False,
+            mensaje=f"Dirección MAC inválida para '{nombre_mostrar}'.",
+            evidencia={"dispositivo": nombre_mostrar, "encontrado": False},
             estado=EstadoResultado.FAILURE,
         )
 
@@ -2283,7 +2432,8 @@ def conectar_bluetooth(dispositivo: str) -> Resultado:
             ["bluetoothctl", "connect", mac],
             capture_output=True, text=True, timeout=15,
         )
-        salida_limpia = limpiar_ansi(resultado.stdout)
+        salida_limpia = _salida_bluetoothctl(resultado)
+        salida_low = salida_limpia.lower()
         verificado = verificar_conexion_bluetooth(mac)
 
         # Si el verificador confirma éxito, o si en tests/entornos mockeados
@@ -2292,55 +2442,68 @@ def conectar_bluetooth(dispositivo: str) -> Resultado:
         if verificado is True:
             es_exitoso = True
         elif verificado is None:
-            if (resultado.returncode == 0 or "successful" in salida_limpia.lower()) and "failed" not in salida_limpia.lower():
+            sin_errores = (
+                "failed" not in salida_low
+                and "error:" not in salida_low
+                and "not available" not in salida_low
+            )
+            if (resultado.returncode == 0 or "successful" in salida_low) and sin_errores:
                 es_exitoso = True
 
         if es_exitoso:
             return Resultado(
                 ok=True,
-                mensaje=f"Conectado a {dispositivo}.",
-                evidencia={"dispositivo": dispositivo, "mac": mac, "conectado": True, "verificado": bool(verificado)},
+                mensaje=f"Conectado a {nombre_mostrar}.",
+                evidencia={"dispositivo": nombre_mostrar, "mac": mac, "conectado": True, "verificado": bool(verificado)},
                 estado=EstadoResultado.SUCCESS,
             )
 
-        # Extraer mensaje de error limpio evitando volcar escapes ANSI
+        err_adapt_salida = _mensaje_error_adaptador_bt(salida_limpia)
         lineas_error = [
             l.strip() for l in salida_limpia.splitlines()
-            if "failed" in l.lower() or "error" in l.lower()
+            if "failed" in l.lower() or "error" in l.lower() or "not available" in l.lower()
         ]
-        detalle = lineas_error[0] if lineas_error else (salida_limpia or "no se estableció la conexión")
+        detalle = err_adapt_salida or (lineas_error[0] if lineas_error else (salida_limpia or "no se estableció la conexión"))
         return Resultado(
             ok=False,
-            mensaje=f"No pude conectar a {dispositivo}: {detalle}",
-            evidencia={"dispositivo": dispositivo, "mac": mac, "conectado": False, "salida": salida_limpia},
+            mensaje=f"No pude conectar a {nombre_mostrar}: {detalle}",
+            evidencia={"dispositivo": nombre_mostrar, "mac": mac, "conectado": False, "salida": salida_limpia[:300]},
             estado=EstadoResultado.FAILURE,
         )
 
     except subprocess.TimeoutExpired:
         return Resultado(
             ok=False,
-            mensaje=f"Se agotó el tiempo intentando conectar a {dispositivo}.",
-            evidencia={"dispositivo": dispositivo, "mac": mac, "timeout": True},
+            mensaje=f"Se agotó el tiempo intentando conectar a {nombre_mostrar}.",
+            evidencia={"dispositivo": nombre_mostrar, "mac": mac, "timeout": True},
             estado=EstadoResultado.FAILURE,
         )
     except Exception as e:
         return Resultado(
             ok=False,
-            mensaje=f"Error conectando a {dispositivo}: {e}",
-            evidencia={"dispositivo": dispositivo, "mac": mac, "error": str(e)},
+            mensaje=f"Error conectando a {nombre_mostrar}: {e}",
+            evidencia={"dispositivo": nombre_mostrar, "mac": mac, "error": str(e)},
             estado=EstadoResultado.FAILURE,
         )
 
 
 def desconectar_bluetooth(dispositivo: str) -> Resultado:
-    """Desconecta un dispositivo Bluetooth ya conectado."""
-    mac = DISPOSITIVOS_BLUETOOTH.get(dispositivo.strip().lower())
+    """Desconecta un dispositivo Bluetooth emparejado (alias o bluetoothctl devices Paired)."""
+    mac, nombre_mostrar, err_res = resolver_dispositivo_bluetooth(dispositivo)
 
     if not mac:
         return Resultado(
             ok=False,
-            mensaje=f"No tengo guardada la dirección de '{dispositivo}'.",
+            mensaje=err_res or f"No encontré el dispositivo Bluetooth '{dispositivo}'.",
             evidencia={"dispositivo": dispositivo, "encontrado": False},
+            estado=EstadoResultado.FAILURE,
+        )
+
+    if not isinstance(mac, str) or not _PATRON_MAC_BT.fullmatch(mac):
+        return Resultado(
+            ok=False,
+            mensaje=f"Dirección MAC inválida para '{nombre_mostrar}'.",
+            evidencia={"dispositivo": nombre_mostrar, "encontrado": False},
             estado=EstadoResultado.FAILURE,
         )
 
@@ -2349,7 +2512,7 @@ def desconectar_bluetooth(dispositivo: str) -> Resultado:
             ["bluetoothctl", "disconnect", mac],
             capture_output=True, text=True, timeout=10,
         )
-        salida_limpia = limpiar_ansi(resultado.stdout)
+        salida_limpia = _salida_bluetoothctl(resultado)
         verificado = verificar_conexion_bluetooth(mac)
 
         es_desconectado = False
@@ -2361,23 +2524,25 @@ def desconectar_bluetooth(dispositivo: str) -> Resultado:
         if es_desconectado:
             return Resultado(
                 ok=True,
-                mensaje=f"Desconectado de {dispositivo}.",
-                evidencia={"dispositivo": dispositivo, "mac": mac, "conectado": False, "verificado": (verificado is False)},
+                mensaje=f"Desconectado de {nombre_mostrar}.",
+                evidencia={"dispositivo": nombre_mostrar, "mac": mac, "conectado": False, "verificado": (verificado is False)},
                 estado=EstadoResultado.SUCCESS,
             )
 
+        err_adapt_salida = _mensaje_error_adaptador_bt(salida_limpia)
+        detalle = err_adapt_salida or salida_limpia or "no se pudo confirmar la desconexión"
         return Resultado(
             ok=False,
-            mensaje=f"No pude desconectar {dispositivo}: {salida_limpia}",
-            evidencia={"dispositivo": dispositivo, "mac": mac, "conectado": True, "salida": salida_limpia},
+            mensaje=f"No pude desconectar {nombre_mostrar}: {detalle}",
+            evidencia={"dispositivo": nombre_mostrar, "mac": mac, "conectado": True, "salida": salida_limpia[:300]},
             estado=EstadoResultado.FAILURE,
         )
 
     except Exception as e:
         return Resultado(
             ok=False,
-            mensaje=f"Error desconectando de {dispositivo}: {e}",
-            evidencia={"dispositivo": dispositivo, "mac": mac, "error": str(e)},
+            mensaje=f"Error desconectando de {nombre_mostrar}: {e}",
+            evidencia={"dispositivo": nombre_mostrar, "mac": mac, "error": str(e)},
             estado=EstadoResultado.FAILURE,
         )
 
@@ -3304,23 +3469,6 @@ tools = [
     {
         "type": "function",
         "function": {
-            "name": "buscar_en_web",
-            "description": "Busca información reciente en internet.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "consulta": {
-                        "type": "string",
-                        "description": "Consulta exacta que debe buscarse.",
-                    }
-                },
-                "required": ["consulta"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "abrir_aplicacion",
             "description": "Abre una aplicación y opcionalmente la coloca en un escritorio.",
             "parameters": {
@@ -3405,7 +3553,6 @@ tools = [
                     "dispositivo": {
                         "type": "string",
                         "description": "Nombre del dispositivo a conectar.",
-                        "enum": list(DISPOSITIVOS_BLUETOOTH),
                     }
                 },
                 "required": ["dispositivo"],
@@ -3423,19 +3570,10 @@ tools = [
                     "dispositivo": {
                         "type": "string",
                         "description": "Nombre del dispositivo a desconectar.",
-                        "enum": list(DISPOSITIVOS_BLUETOOTH),
                     }
                 },
                 "required": ["dispositivo"],
             },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "actualizar_sistema",
-            "description": "Inicia la actualización de paquetes del sistema en una terminal.",
-            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -3594,14 +3732,12 @@ TOOLS_FUNCIONES = {
     "reporte_clima": reporte_clima,
     "estado_sistema": estado_sistema,
     "tomar_captura": tomar_captura,
-    "buscar_en_web": buscar_en_web,
     "abrir_aplicacion": abrir_aplicacion,
     "mover_ventana": mover_ventana,
     "cambiar_escritorio": cambiar_escritorio,
     "controlar_bluetooth": controlar_bluetooth,
     "conectar_bluetooth": conectar_bluetooth,
     "desconectar_bluetooth": desconectar_bluetooth,
-    "actualizar_sistema": actualizar_sistema,
     "verificar_actualizaciones": verificar_actualizaciones,
     "abrir_radio_musica": abrir_radio_musica,
     "abrir_pestanas_busqueda": abrir_pestanas_busqueda,
@@ -3669,7 +3805,6 @@ _TOOLS_LEGACY_LECTURA: frozenset[str] = frozenset({
     "reporte_clima",
     "estado_sistema",
     "tomar_captura",
-    "buscar_en_web",
     "verificar_actualizaciones",
     "analizar_pantalla",
     "ver_recados",
@@ -3683,7 +3818,6 @@ _TOOLS_LEGACY_F01: frozenset[str] = frozenset({
 })
 
 _TOOLS_LEGACY_BLOQUEADAS_EN_JUEGO: frozenset[str] = frozenset({
-    "actualizar_sistema",
     "analizar_pantalla",
     "abrir_pestanas_busqueda",
 })
@@ -3861,7 +3995,11 @@ def _construir_catalogo_tools() -> CatalogoTools:
 
 catalogo_tools = _construir_catalogo_tools()
 
-_TOOLS_OCULTAS_LLM: frozenset[str] = frozenset({"abrir_radio_musica", "control_multimedia"})
+_TOOLS_OCULTAS_LLM: frozenset[str] = frozenset({
+    "abrir_radio_musica",
+    "control_multimedia",
+    "buscar_en_web",
+})
 
 
 def catalogo_unificado_gemini() -> list[dict]:
@@ -3874,9 +4012,11 @@ def resolver_tools_para_proveedor(proveedor: Any, texto: str) -> list[dict]:
     """Resuelve los esquemas de tools según proveedor (catálogo estable para Gemini)."""
     if getattr(proveedor, "nombre", "") != "gemini":
         return tools_necesarias(texto)
-    if es_pregunta_explicativa_o_hipotetica(texto) or es_orden_negada(texto):
-        return [t for t in tools if t["function"]["name"] == "buscar_en_web"]
-    if PATRON_PREGUNTA_CONCEPTUAL.search(texto):
+    if (
+        es_pregunta_explicativa_o_hipotetica(texto)
+        or es_orden_negada(texto)
+        or PATRON_PREGUNTA_CONCEPTUAL.search(texto)
+    ):
         return []
     return catalogo_unificado_gemini()
 
@@ -4810,18 +4950,6 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
             memoria_contexto.fijar_confirmacion({"accion": "reiniciar"}, origen=origen, comando="energia")
         return [("confirmar_accion", {"accion": "reiniciar"})]
 
-    palabras_actualizar = (
-        r"(?:el\s+sistema|los\s+paquetes|todo|el\s+pc|la\s+pc|"
-        r"el\s+computador|la\s+computadora)"
-    )
-
-    if re.search(
-        rf"\b(actualízate|actualizate)\b"
-        rf"|\bactualiza(?:r)?\s+{palabras_actualizar}\b",
-        t
-    ):
-        comandos.append(("actualizar_sistema", {}))
-
     if re.search(
         r"\b(?:tengo|hay)\s+(?:actualizaciones|paquetes)\s+pendientes\b"
         r"|\bcu[aá]ntas actualizaciones (?:tengo|hay)\b"
@@ -5391,7 +5519,7 @@ TEMAS_TOOLS = {
     ),
     "actualizaciones": (
         ("actualiza", "paquetes", "update"),
-        ("actualizar_sistema", "verificar_actualizaciones"),
+        ("verificar_actualizaciones",),
     ),
     "bluetooth": (
         ("bluetooth", "audifono", "auricular", "parlante", "conect",
@@ -5402,15 +5530,10 @@ TEMAS_TOOLS = {
         ("pantalla", "captura", "screenshot", "que ves", "mira esto"),
         ("tomar_captura", "analizar_pantalla"),
     ),
-    "busqueda": (
-        ("busc", "investiga", "internet", "en la web", "noticia",
-         "informacion reciente"),
-        ("buscar_en_web",),
-    ),
     "pestanas": (
         ("paper", "articulos", "fuentes", "imagenes", "pestana", "pagina",
          "sitio"),
-        ("abrir_pestanas_busqueda", "buscar_en_web"),
+        ("abrir_pestanas_busqueda",),
     ),
     "recados": (
         ("recado", "recuerdame", "acuerdame", "pendiente", "tengo que",
@@ -5565,15 +5688,13 @@ def _menciona_app_explicita(t_clean: str, excluir: frozenset[str]) -> bool:
 
 def tools_necesarias(texto: str):
     """Envía a Groq solo los schemas de los temas que aparecen en el texto."""
-    if es_pregunta_explicativa_o_hipotetica(texto) or es_orden_negada(texto):
-        # Para preguntas explicativas, hipotéticas u órdenes negadas ("No abras Discord"),
-        # NUNCA se envían herramientas de modificación o acción del sistema a Groq.
-        # Solo se permite buscar_en_web para responder dudas conceptuales y evitar el
-        # bug 400 de openai/gpt-oss-120b cuando no tiene herramientas.
-        return [t for t in tools if t["function"]["name"] == "buscar_en_web"]
-    if PATRON_PREGUNTA_CONCEPTUAL.search(texto):
-        # Preguntas conceptuales ("¿qué es flutter?", "¿qué es un archivo pdf?"):
-        # no enviar herramientas de acción/archivos y mantener 0 esquemas para Groq.
+    if (
+        es_pregunta_explicativa_o_hipotetica(texto)
+        or es_orden_negada(texto)
+        or PATRON_PREGUNTA_CONCEPTUAL.search(texto)
+    ):
+        # Preguntas explicativas, hipotéticas, conceptuales u órdenes negadas:
+        # no enviar herramientas al proveedor LLM.
         return []
 
     nombres = set()
@@ -5608,8 +5729,6 @@ def tools_necesarias(texto: str):
             nombres.add("cerrar_aplicacion")
         elif m_abrir and m_cerrar:
             nombres.update(("abrir_aplicacion", "cerrar_aplicacion"))
-        elif PATRON_BUSQUEDA_FALLBACK.search(texto) or PATRON_BUSQUEDA_FALLBACK.search(t_clean):
-            nombres.add("buscar_en_web")
     elif temas:
         # Si se seleccionaron herramientas de apps, discriminar apertura vs cierre de forma inequívoca:
         # una orden de apertura nunca incluye cerrar_aplicacion, ni viceversa.
@@ -5838,9 +5957,6 @@ def ejecutar_comando_local(nombre: str, args: dict):
         verbo = "apagar" if args.get("accion") == "apagar" else "reiniciar"
         return f"¿Confirmas que quieres {verbo} el sistema, Keric? Di 'sí' para seguir."
 
-    if nombre == "actualizar_sistema":
-        return actualizar_sistema()
-
     if nombre == "verificar_actualizaciones":
         return verificar_actualizaciones()
 
@@ -6055,8 +6171,8 @@ Sé breve: máximo 3 frases salvo que pida más detalle. Mejor corto y \
 completo que largo y cortado.
 Tu respuesta se lee en voz alta: nunca uses markdown, listas ni \
 tablas; habla en prosa corrida.
-Usa herramientas solo si te piden una acción o un dato que no sabes \
-(buscar_en_web solo para información reciente). Nunca inventes resultados.
+Usa herramientas solo si te piden una acción o un dato que no sabes. \
+Nunca inventes resultados.
 Te hablan por voz y la transcripción a veces viene mal conjugada \
 ("abro Steam" es "abre Steam", "reinicio" es "reinicia"). Nunca digas \
 que hiciste una acción sin haber llamado a su herramienta; si no la \
@@ -6649,19 +6765,48 @@ async def _procesar_mensaje(
                     gestor_estado_conversacional.limpiar_desambiguacion(origen)
                     # Invariante de seguridad: una desambiguación jamás ejecuta acciones destructivas sin confirmar.
                     cmd_destructivo = next(
-                        ((n, a) for n, a in comandos_res if n in ("energia", "control_energia", "confirmar_accion")),
+                        (
+                            (n, a)
+                            for n, a in comandos_res
+                            if n in ("energia", "control_energia", "cerrar_aplicacion", "cerrar_todo", "confirmar_accion")
+                        ),
                         None,
                     )
                     if cmd_destructivo is not None:
-                        _, args_dest = cmd_destructivo
-                        accion_dest = args_dest.get("accion", "apagar")
-                        gestor_estado_conversacional.fijar_confirmacion(
-                            origen,
-                            "energia",
-                            {"accion": accion_dest},
-                            motivo="Confirmación requerida tras desambiguación",
+                        nombre_dest, args_dest = cmd_destructivo
+                        args_dest_dict = dict(args_dest) if isinstance(args_dest, dict) else {}
+                        cmd_confirmar = (
+                            args_dest_dict.get("comando")
+                            if nombre_dest == "confirmar_accion"
+                            and args_dest_dict.get("comando") in ("cerrar_aplicacion", "cerrar_todo")
+                            else nombre_dest
                         )
-                        comandos_exec = [("confirmar_accion", {"accion": accion_dest})]
+                        if cmd_confirmar == "cerrar_aplicacion":
+                            args_conf = {k: v for k, v in args_dest_dict.items() if k != "comando"}
+                            gestor_estado_conversacional.fijar_confirmacion(
+                                origen,
+                                "cerrar_aplicacion",
+                                args_conf,
+                                motivo="Confirmación requerida tras desambiguación",
+                            )
+                            comandos_exec = [("confirmar_accion", {"comando": "cerrar_aplicacion", **args_conf})]
+                        elif cmd_confirmar == "cerrar_todo":
+                            gestor_estado_conversacional.fijar_confirmacion(
+                                origen,
+                                "cerrar_todo",
+                                {},
+                                motivo="Confirmación requerida tras desambiguación",
+                            )
+                            comandos_exec = [("confirmar_accion", {"comando": "cerrar_todo"})]
+                        else:
+                            accion_dest = args_dest_dict.get("accion", "apagar")
+                            gestor_estado_conversacional.fijar_confirmacion(
+                                origen,
+                                "energia",
+                                {"accion": accion_dest},
+                                motivo="Confirmación requerida tras desambiguación",
+                            )
+                            comandos_exec = [("confirmar_accion", {"accion": accion_dest})]
                     else:
                         comandos_exec = comandos_res
                     registro["ruta"] = "desambiguacion"
@@ -7035,7 +7180,7 @@ async def _procesar_mensaje(
                     es_pregunta_explicativa_o_hipotetica(mensaje_usuario)
                     or bool(PATRON_PREGUNTA_CONCEPTUAL.search(mensaje_usuario))
                 )
-                if (es_explicativa or es_orden_negada(mensaje_usuario)) and fn_name_eff != "buscar_en_web":
+                if es_explicativa or es_orden_negada(mensaje_usuario):
                     print(f"[!] Tool call '{fn_name_eff}' bloqueada: la consulta es explicativa/hipotética u orden negada.")
                     msg_bloqueo = (
                         "No se ejecutó ninguna acción porque tu consulta es una pregunta conceptual o explicativa."

@@ -1730,13 +1730,15 @@ class TestU54AeriEscenas(unittest.TestCase):
 
         cat = madeline_server.catalogo_unificado_gemini()
         nombres = [t["function"]["name"] for t in cat]
-        self.assertEqual(len(cat), 35)
+        self.assertEqual(len(cat), 33)
         self.assertEqual(nombres, sorted(nombres))
         self.assertNotIn("abrir_radio_musica", nombres)
         self.assertNotIn("control_multimedia", nombres)
+        self.assertNotIn("actualizar_sistema", nombres)
+        self.assertNotIn("buscar_en_web", nombres)
 
-        # Schema acotado en CatalogoTools sin mutar ms.tools (28 tools)
-        self.assertEqual(len(madeline_server.tools), 28)
+        # Schema acotado en CatalogoTools sin mutar ms.tools (26 tools)
+        self.assertEqual(len(madeline_server.tools), 26)
         spec_vol = next(t for t in cat if t["function"]["name"] == "ajustar_volumen")
         self.assertNotIn("aplicacion", spec_vol["function"]["parameters"]["properties"])
         orig_vol = next(t for t in madeline_server.tools if t["function"]["name"] == "ajustar_volumen")
@@ -1747,22 +1749,19 @@ class TestU54AeriEscenas(unittest.TestCase):
         prov_groq = SimpleNamespace(nombre="groq")
         self.assertEqual(
             len(madeline_server.resolver_tools_para_proveedor(prov_gemini, "pon música de celeste")),
-            35,
+            33,
         )
         self.assertEqual(
             madeline_server.resolver_tools_para_proveedor(prov_gemini, "¿qué es flutter?"),
             [],
         )
         self.assertEqual(
-            [
-                t["function"]["name"]
-                for t in madeline_server.resolver_tools_para_proveedor(prov_gemini, "no abras steam")
-            ],
-            ["buscar_en_web"],
+            madeline_server.resolver_tools_para_proveedor(prov_gemini, "no abras steam"),
+            [],
         )
         self.assertLess(
             len(madeline_server.resolver_tools_para_proveedor(prov_groq, "pon música de celeste")),
-            35,
+            33,
         )
 
         # FAST vs AGENT con catálogo completo

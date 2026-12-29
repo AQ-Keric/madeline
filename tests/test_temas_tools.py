@@ -41,7 +41,7 @@ class TestTemasTools(unittest.TestCase):
             "cuánta RAM estoy usando": {"estado_sistema"},
             "conecta los audífonos": {"conectar_bluetooth"},
             "¿qué ves en la pantalla?": {"analizar_pantalla"},
-            "busca quién ganó el partido": {"buscar_en_web"},
+            "busca quién ganó el partido": set(),
             # Frases reales del log: Whisper conjuga mal el verbo.
             "MADELINE, abro Steam.": {"abrir_aplicacion"},
             "MADELINE, reinicie el servidor.": {"reiniciar_servidor"},
@@ -54,6 +54,7 @@ class TestTemasTools(unittest.TestCase):
         for frase, esperadas in casos.items():
             with self.subTest(frase=frase):
                 self.assertTrue(esperadas <= nombres(frase), nombres(frase))
+        self.assertEqual(nombres("busca quién ganó el partido"), set())
 
     def test_palabras_parecidas_no_activan_temas(self):
         # "abril" no es "abrir", "rama" no es "RAM", "tiempo" solo no es clima.

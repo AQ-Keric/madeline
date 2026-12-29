@@ -469,46 +469,46 @@ class TestGroq(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(parche.stop)
 
     async def test_busqueda_web_se_resume(self):
+        from services.llm import LLMResponse
+
         snippets = "Resultados web para 'x':\n1. Argentina ganó en 2022.\n"
-        llamadas = [
-            respuesta_groq_con_tool("buscar_en_web", '{"consulta": "mundial 2022"}'),
-            respuesta_groq_texto("Lo ganó Argentina, Keric."),
-        ]
+        solicitudes = []
 
-        buscar = mock.Mock(return_value=snippets)
-        with mock.patch.dict(j.TOOLS_FUNCIONES, {"buscar_en_web": buscar}), \
-             mock.patch.object(j.client.chat.completions, "create",
-                               side_effect=llamadas) as create:
-            respuesta = await j.procesar_mensaje(
-                j.ChatRequest(message="¿quién ganó el mundial 2022?"), origen="pc"
-            )
+        class _FakeProvider:
+            nombre = "groq"
+            default_model = "openai/gpt-oss-120b"
 
-        buscar.assert_called_once_with(consulta="mundial 2022")
-        self.assertEqual(respuesta.response, "Lo ganó Argentina, Keric.")
-        # Los snippets llegan a la segunda llamada.
-        self.assertIn("Argentina ganó en 2022", str(create.call_args_list[1]))
-        # La segunda llamada es la mínima: sin tools ni historial.
-        segunda = create.call_args_list[1].kwargs
-        self.assertNotIn("tools", segunda)
-        self.assertEqual(len(segunda["messages"]), 2)
+            async def generar_respuesta(self, sol):
+                solicitudes.append(sol)
+                return LLMResponse(texto="Lo ganó Argentina, Keric.", finish_reason="stop", modelo="test")
+
+        with mock.patch.object(j, "obtener_llm_provider_async", mock.AsyncMock(return_value=_FakeProvider())):
+            resumen = await j.resumir_busqueda("¿quién ganó el mundial 2022?", snippets)
+
+        self.assertEqual(resumen, "Lo ganó Argentina, Keric.")
+        self.assertEqual(len(solicitudes), 1)
+        sol = solicitudes[0]
+        self.assertIsNone(sol.tools)
+        self.assertEqual(len(sol.mensajes), 2)
+        self.assertIn("Argentina ganó en 2022", sol.mensajes[1].contenido)
 
     async def test_busqueda_sin_cuota_lee_primer_resultado(self):
+        from services.llm import LLMRateLimitError
+
         snippets = "Resultados web para 'x':\n1. Argentina ganó en 2022.\n"
-        llamadas = [
-            respuesta_groq_con_tool("buscar_en_web", '{"consulta": "x"}'),
-            error_sin_cuota(),
-        ]
 
-        buscar = mock.Mock(return_value=snippets)
-        with mock.patch.dict(j.TOOLS_FUNCIONES, {"buscar_en_web": buscar}), \
-             mock.patch.object(j.client.chat.completions, "create",
-                               side_effect=llamadas):
-            respuesta = await j.procesar_mensaje(
-                j.ChatRequest(message="¿quién ganó el mundial?"), origen="pc"
-            )
+        class _FakeProviderSinCuota:
+            nombre = "groq"
+            default_model = "openai/gpt-oss-120b"
 
-        self.assertIn("Argentina ganó en 2022", respuesta.response)
-        self.assertNotIn("Resultados web", respuesta.response)
+            async def generar_respuesta(self, sol):
+                raise LLMRateLimitError("rate limit", provider="groq")
+
+        with mock.patch.object(j, "obtener_llm_provider_async", mock.AsyncMock(return_value=_FakeProviderSinCuota())):
+            resumen = await j.resumir_busqueda("¿quién ganó el mundial?", snippets)
+
+        self.assertIn("Argentina ganó en 2022", resumen)
+        self.assertNotIn("Resultados web", resumen)
 
     async def test_sin_cuota_responde_en_vez_de_error_500(self):
         with mock.patch.object(j.client.chat.completions, "create",
