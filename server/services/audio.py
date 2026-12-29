@@ -5,6 +5,23 @@ import time
 from typing import Callable, Optional
 
 
+def obtener_volumen() -> Optional[int]:
+    """Obtiene el volumen actual del sistema (0..100) vía pamixer, o None si falla."""
+    try:
+        res = subprocess.run(
+            ["pamixer", "--get-volume"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if res.returncode != 0:
+            return None
+        valor = int((res.stdout or "").strip())
+        return max(0, min(100, valor))
+    except Exception:
+        return None
+
+
 def ajustar_volumen(accion: str, porcentaje: int = 10, aplicacion: str = None) -> str:
     """Ajusta el volumen del sistema o de una aplicación específica."""
     try:

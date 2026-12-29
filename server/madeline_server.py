@@ -3912,7 +3912,12 @@ def normalizar_terminos(texto: str) -> str:
     return " ".join(palabras)
 
 
-RUTINAS = {}
+RUTINAS = {
+    "modo juego": [("activar_escena", {"escena": "modo juego", "cerrar_distracciones": False})],
+    "modo trabajo": [("activar_escena", {"escena": "modo trabajo", "cerrar_distracciones": False})],
+    "modo estudio": [("activar_escena", {"escena": "modo estudio", "cerrar_distracciones": False})],
+    "modo descanso": [("activar_escena", {"escena": "modo descanso", "cerrar_distracciones": False})],
+}
 
 
 def extraer_pedido_analisis_pantalla(texto_original: str):
@@ -4556,10 +4561,17 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
     t = normalizar_terminos(t_crudo)
     comandos = []
 
-    for nombre_rutina, pasos in RUTINAS.items():
-        if nombre_rutina in t:
-            comandos.extend(pasos)
-            break
+    _omite_rutina = bool(
+        re.search(
+            r"\b(?:cierra|cerrar|cerrando|mata|matar|distracci\w*|apps?|aplicaciones|desha[cz]\w*|sal(?:ir)?|quita(?:r)?|revierte|revertir)\b",
+            t,
+        )
+    )
+    if not _omite_rutina:
+        for nombre_rutina, pasos in RUTINAS.items():
+            if re.search(rf"\b{re.escape(nombre_rutina)}\b", t):
+                comandos.extend(pasos)
+                break
 
     clima = extraer_pedido_clima(t)
     if clima:
@@ -5296,14 +5308,16 @@ TEMAS_TOOLS_CATALOGO = {
         ("leer_contexto_escritorio",),
     ),
     "musica_aeri": (
-        ("aeri", "ytm-rs", "encola", "encolar", "playlist", "me gusta",
-         "like", "dislike", "shuffle", "aleatorio", "repetir", "repite", "cola",
-         "pon musica", "ponme", "pon una", "pon algo", "reproduce", "reproducir"),
+        ("aeri", "ytm-rs", "encola", "encolar", "a la cola", "en la cola",
+         "playlist", "dale like", "dar like", "dislike", "shuffle",
+         "modo aleatorio", "repetir cancion", "repetir playlist",
+         "pon musica", "ponme musica", "pon una cancion", "pon algo de musica",
+         "reproduce", "reproducir"),
         ("reproducir_musica_aeri", "control_aeri"),
     ),
     "escenas": (
         ("modo estudio", "modo juego", "modo trabajo", "modo descanso",
-         "estudio", "juego", "trabajo", "descanso",
+         "activa escena", "activar escena",
          "escena", "deshacer escena", "deshaz escena"),
         ("activar_escena", "deshacer_escena"),
     ),

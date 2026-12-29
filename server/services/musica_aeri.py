@@ -73,6 +73,62 @@ COMANDOS_AERI_SOPORTADOS: frozenset[str] = frozenset({
 
 _MPRIS_PLAYER: str = "ytm_rs"
 _MAX_RESULTADOS_BUSQUEDA: int = 5
+_COMANDOS_EFECTO_OBSERVABLE: frozenset[str] = frozenset({"enqueue", "remove", "move", "jump"})
+
+
+def _extraer_snapshot_dict(data: Any) -> dict[str, Any]:
+    """Extrae el diccionario de campos de snapshot (directo o envuelto en 'snapshot'/'data')."""
+    if not isinstance(data, Mapping):
+        return {}
+    if isinstance(data.get("snapshot"), Mapping):
+        return dict(data["snapshot"])
+    if isinstance(data.get("data"), Mapping) and (
+        "playing" in data["data"] or "title" in data["data"] or "up_next" in data["data"]
+    ):
+        return dict(data["data"])
+    return dict(data)
+
+
+def _es_mensaje_snapshot(data: Any) -> bool:
+    """Determina si un payload recibido por WS corresponde a un snapshot de estado."""
+    return (
+        isinstance(data, Mapping)
+        and "event" not in data
+        and "ok" not in data
+        and (
+            "playing" in data
+            or "title" in data
+            or "position" in data
+            or "up_next" in data
+        )
+    )
+
+
+def _cambio_observable_en_snapshot(
+    cmd: str,
+    snap_antes: Mapping[str, Any],
+    snap_despues: Mapping[str, Any],
+    params: Mapping[str, Any],
+) -> bool:
+    """Comprueba si un segundo snapshot refleja el efecto de un comando observable."""
+    antes = _extraer_snapshot_dict(snap_antes)
+    despues = _extraer_snapshot_dict(snap_despues)
+    if cmd == "enqueue":
+        vid = str(params.get("video_id") or "").strip()
+        up_antes = antes.get("up_next")
+        up_despues = despues.get("up_next")
+        if vid and isinstance(up_despues, list):
+            for item in up_despues:
+                if isinstance(item, Mapping):
+                    item_id = str(item.get("id") or item.get("video_id") or "").strip()
+                    if item_id == vid:
+                        return True
+        return up_despues != up_antes
+    if cmd in ("remove", "move"):
+        return despues.get("up_next") != antes.get("up_next")
+    if cmd == "jump":
+        return (despues.get("index") != antes.get("index")) or (despues.get("id") != antes.get("id"))
+    return False
 
 
 def obtener_ws_url_aeri() -> str:
@@ -398,18 +454,40 @@ class ClienteAeriWS:
 
             raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout_s)
             datos = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
-            es_snapshot_inicial = (
-                isinstance(datos, Mapping)
-                and "event" not in datos
-                and "ok" not in datos
-                and ("playing" in datos or "title" in datos or "position" in datos)
-            )
+            es_snapshot_inicial = _es_mensaje_snapshot(datos)
             if es_snapshot_inicial:
+                snapshot_inicial = datos
                 try:
                     raw2 = await asyncio.wait_for(ws.recv(), timeout=min(self.timeout_s, 0.25))
-                    datos = json.loads(raw2) if isinstance(raw2, (str, bytes)) else raw2
+                    datos2 = json.loads(raw2) if isinstance(raw2, (str, bytes)) else raw2
                 except asyncio.TimeoutError:
-                    return {"ok": True, "cmd": cmd, "snapshot_inicial_drenado": True}
+                    if cmd in _COMANDOS_EFECTO_OBSERVABLE:
+                        return {
+                            "ok": False,
+                            "confirmado": False,
+                            "cmd": cmd,
+                            "snapshot_inicial_drenado": True,
+                            "error": f"Aeri no confirmó '{cmd}' ni reflejó cambios en el snapshot.",
+                        }
+                    return {"ok": True, "confirmado": False, "cmd": cmd, "snapshot_inicial_drenado": True}
+
+                if _es_mensaje_snapshot(datos2) and cmd in _COMANDOS_EFECTO_OBSERVABLE:
+                    if not _cambio_observable_en_snapshot(cmd, snapshot_inicial, datos2, params):
+                        return {
+                            "ok": False,
+                            "confirmado": False,
+                            "cmd": cmd,
+                            "cambio_detectado": False,
+                            "error": f"Aeri no reflejó cambios en el snapshot tras '{cmd}'.",
+                        }
+                    return {
+                        "ok": True,
+                        "confirmado": True,
+                        "cmd": cmd,
+                        "cambio_detectado": True,
+                        "snapshot": dict(datos2),
+                    }
+                datos = datos2
 
         if isinstance(datos, list):
             return {"playlists": datos}
@@ -671,6 +749,13 @@ def ejecutar_comando_aeri(
             params["mode"] = mode
 
         resp = _ejecutar_async(cliente.enviar_comando(cmd, **params))
+        if isinstance(resp, Mapping) and resp.get("ok") is False:
+            return Resultado(
+                ok=False,
+                mensaje=f"No se pudo confirmar '{cmd}' en Aeri: {resp.get('error') or 'sin confirmación del servidor'}",
+                evidencia={"via": "ws", "comando": cmd, "confirmado": False, "respuesta": resp},
+                estado=EstadoResultado.FAILURE,
+            )
         return Resultado(
             ok=True,
             mensaje=f"Comando '{cmd}' ejecutado en Aeri.",

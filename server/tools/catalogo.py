@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import inspect
-from typing import Any, Callable, Literal, Optional, Sequence
+import math
+from typing import Any, Callable, Literal, Optional, Sequence, Union
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 try:
     from resultado import EstadoResultado, Resultado, normalizar_resultado
@@ -406,12 +407,26 @@ class ArgsControlAeri(BaseModel):
         "seek", "jump", "remove", "move", "get_playlists",
         "add_to_playlist", "enqueue", "snapshot",
     ]
-    valor: Optional[Any] = None
+    valor: Optional[Union[int, float]] = None
     video_id: Optional[str] = None
     playlist_id: Optional[str] = None
     destino_index: Optional[int] = None
     next_en_cola: bool = False
     mode: Optional[Literal["off", "all", "one"]] = None
+
+    @field_validator("valor", mode="before")
+    @classmethod
+    def _rechazar_bool_valor(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("valor no puede ser booleano.")
+        return v
+
+    @field_validator("valor", mode="after")
+    @classmethod
+    def _validar_valor_finito(cls, v: Optional[Union[int, float]]) -> Optional[Union[int, float]]:
+        if v is not None and not math.isfinite(float(v)):
+            raise ValueError("valor debe ser un número finito.")
+        return v
 
 
 class ArgsActivarEscena(BaseModel):
@@ -470,7 +485,7 @@ def registrar_tools_u54(catalogo: CatalogoTools) -> CatalogoTools:
                             "add_to_playlist", "enqueue", "snapshot",
                         ],
                     },
-                    "valor": {"description": "Valor numérico opcional (volumen, posición o índice)."},
+                    "valor": {"type": "number", "description": "Valor numérico opcional (volumen, posición o índice)."},
                     "video_id": {"type": "string", "description": "ID de video para enqueue o add_to_playlist."},
                     "playlist_id": {"type": "string", "description": "ID de playlist para add_to_playlist."},
                     "destino_index": {"type": "integer", "description": "Índice destino para move."},

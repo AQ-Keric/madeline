@@ -523,6 +523,7 @@ class TestU54AeriEscenas(unittest.TestCase):
             mock.patch.object(escenas._hyprland_mod, "mover_ventana_por_address", return_value=True),
             mock.patch.object(escenas._hyprland_mod, "cambiar_escritorio", return_value="ok"),
             mock.patch.object(escenas._hyprland_mod, "verificar_escritorio_activo", side_effect=lambda w: (True, w)),
+            mock.patch.object(escenas._audio_mod, "obtener_volumen", return_value=50),
             mock.patch.object(escenas._audio_mod, "ajustar_volumen", return_value="ok"),
             mock.patch.object(escenas._aeri_mod, "ejecutar_comando_aeri", return_value=SimpleNamespace(ok=False, evidencia={})),
             mock.patch.object(escenas, "obtener_resource_manager", return_value=rm),
@@ -748,8 +749,15 @@ class TestU54AeriEscenas(unittest.TestCase):
     def test_modo_juego_en_router_local_no_hace_bypass_f01(self):
         import madeline_server
 
-        cmds = madeline_server.router_local("modo juego")
-        self.assertEqual(cmds, [])
+        for escena in ("modo juego", "modo trabajo", "modo estudio", "modo descanso"):
+            with self.subTest(escena=escena):
+                self.assertEqual(
+                    madeline_server.router_local(escena),
+                    [("activar_escena", {"escena": escena, "cerrar_distracciones": False})],
+                )
+        self.assertEqual(madeline_server.router_local("modo juego cerrando distracciones"), [])
+        self.assertEqual(madeline_server.router_local("deshacer modo juego"), [])
+        self.assertEqual(madeline_server.router_local("no pongas modo juego"), [])
         nombres_tools = [t["function"]["name"] for t in madeline_server.tools_necesarias("modo juego")]
         self.assertIn("activar_escena", nombres_tools)
 
@@ -894,6 +902,406 @@ class TestU54AeriEscenas(unittest.TestCase):
         )
         self.assertTrue(res.ok)
         self.assertEqual(popen_cmds, [["ytm-rs", "https://music.youtube.com/playlist?list=PL_FALLBACK_01"]])
+
+    # ------------------------------------------------------------
+    # 8. Regresiones D1–D5 (U-5.4)
+    # ------------------------------------------------------------
+
+    def test_d1_control_aeri_schema_valor_numerico_y_rechazo_bool(self):
+        from pydantic import ValidationError
+        import madeline_server
+        from services.llm.providers.gemini import _sanitizar_schema_gemini
+        from tools.catalogo import ArgsControlAeri
+
+        spec = madeline_server.catalogo_tools.obtener("control_aeri")
+        self.assertIsNotNone(spec)
+        schema_gem = _sanitizar_schema_gemini(spec.parametros_schema)
+        self.assertEqual(schema_gem["properties"]["valor"]["type"], "number")
+
+        for val_ok in (0, 50, 0.5, None):
+            with self.subTest(val_ok=val_ok):
+                modelo = ArgsControlAeri.model_validate({"comando": "set_volume", "valor": val_ok})
+                self.assertEqual(modelo.valor, val_ok)
+
+        for val_bad in (True, False, float("nan"), float("inf"), "texto"):
+            with self.subTest(val_bad=val_bad):
+                with self.assertRaises(ValidationError):
+                    ArgsControlAeri.model_validate({"comando": "set_volume", "valor": val_bad})
+
+    def test_d2_triggers_catalogo_evitan_falsos_positivos_cotidianos(self):
+        import madeline_server
+
+        tools_u54 = {"activar_escena", "deshacer_escena", "control_aeri", "reproducir_musica_aeri"}
+        frases_cotidianas = (
+            "hoy tuve mucho trabajo",
+            "necesito un descanso",
+            "me gusta programar",
+            "ponme un recordatorio",
+            "repite eso",
+        )
+        for frase in frases_cotidianas:
+            with self.subTest(frase=frase):
+                nombres = {t["function"]["name"] for t in madeline_server.tools_necesarias(frase)}
+                self.assertEqual(nombres & tools_u54, set())
+
+        casos_positivos = (
+            ("modo estudio", {"activar_escena"}),
+            ("deshacer escena", {"deshacer_escena"}),
+            ("pon musica rock", {"reproducir_musica_aeri", "control_aeri"}),
+            ("encola esta cancion", {"reproducir_musica_aeri", "control_aeri"}),
+        )
+        for frase, esperadas in casos_positivos:
+            with self.subTest(frase_positiva=frase):
+                nombres = {t["function"]["name"] for t in madeline_server.tools_necesarias(frase)}
+                self.assertTrue(esperadas.issubset(nombres))
+
+    def test_d3_enqueue_sin_confirmacion_o_sin_cambio_snapshot_falla(self):
+        class _FakeResp:
+            status_code = 200
+            headers = {"content-type": "application/json"}
+            text = "{}"
+
+            @staticmethod
+            def json():
+                return {
+                    "results": [
+                        {
+                            "video_id": "dQw4w9WgXcQ",
+                            "title": "Tema Encolar",
+                            "artist": "Artista",
+                        }
+                    ]
+                }
+
+        class _FakeHttpxClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def get(self, url: str, **kwargs):
+                return _FakeResp()
+
+        popen_llamadas: list[Any] = []
+
+        class _FakeSubproc:
+            DEVNULL = -1
+
+            @staticmethod
+            def run(cmd, **kwargs):
+                return SimpleNamespace(returncode=1, stdout="", stderr="no mpris")
+
+            @staticmethod
+            def Popen(cmd, **kwargs):
+                popen_llamadas.append(cmd)
+                return SimpleNamespace(pid=1)
+
+        class _SnapshotTimeoutWS:
+            def __init__(self):
+                self._enviados: list[Any] = []
+                self._paso = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send(self, data: str) -> None:
+                self._enviados.append(json.loads(data))
+
+            async def recv(self) -> str:
+                self._paso += 1
+                if self._paso == 1:
+                    return json.dumps({"id": "init0", "title": "Idle", "playing": False, "up_next": []})
+                raise asyncio.TimeoutError("sin respuesta tras snapshot inicial")
+
+        res_timeout = musica_aeri.ejecutar_comando_aeri(
+            "enqueue",
+            video_id="dQw4w9WgXcQ",
+            ws_url="ws://127.0.0.1:26540",
+            connect_fn=lambda url, **kwargs: _SnapshotTimeoutWS(),
+            _subprocess=_FakeSubproc,
+        )
+        self.assertFalse(res_timeout.ok)
+        self.assertEqual(res_timeout.estado, EstadoResultado.FAILURE)
+
+        res_enq_timeout = musica_aeri.reproducir_musica_aeri(
+            "tema encolar",
+            encolar=True,
+            ws_url="ws://127.0.0.1:26540",
+            connect_fn=lambda url, **kwargs: _SnapshotTimeoutWS(),
+            client_factory=_FakeHttpxClient,
+            _subprocess=_FakeSubproc,
+        )
+        self.assertFalse(res_enq_timeout.ok)
+        self.assertEqual(res_enq_timeout.estado, EstadoResultado.FAILURE)
+        self.assertEqual(popen_llamadas, [])
+
+        # Segundo snapshot sin cambios en up_next -> FAILURE
+        snap_base = {"id": "init0", "title": "Idle", "playing": False, "up_next": []}
+        res_sin_cambio = musica_aeri.ejecutar_comando_aeri(
+            "enqueue",
+            video_id="dQw4w9WgXcQ",
+            ws_url="ws://127.0.0.1:26540",
+            connect_fn=_hacer_connect_mock([dict(snap_base)], [], [], snapshot_inicial=snap_base),
+            _subprocess=_FakeSubproc,
+        )
+        self.assertFalse(res_sin_cambio.ok)
+        self.assertEqual(res_sin_cambio.estado, EstadoResultado.FAILURE)
+
+        # Segundo snapshot con el video_id en up_next -> SUCCESS
+        snap_con_item = {
+            "id": "init0",
+            "title": "Idle",
+            "playing": False,
+            "up_next": [{"id": "dQw4w9WgXcQ", "title": "Tema Encolar"}],
+        }
+        res_con_cambio = musica_aeri.ejecutar_comando_aeri(
+            "enqueue",
+            video_id="dQw4w9WgXcQ",
+            ws_url="ws://127.0.0.1:26540",
+            connect_fn=_hacer_connect_mock([snap_con_item], [], [], snapshot_inicial=snap_base),
+            _subprocess=_FakeSubproc,
+        )
+        self.assertTrue(res_con_cambio.ok)
+        self.assertEqual(res_con_cambio.estado, EstadoResultado.SUCCESS)
+
+        # Confirmación explícita {"ok": True} -> SUCCESS
+        res_ok_explicito = musica_aeri.ejecutar_comando_aeri(
+            "enqueue",
+            video_id="dQw4w9WgXcQ",
+            ws_url="ws://127.0.0.1:26540",
+            connect_fn=_hacer_connect_mock([{"ok": True}], [], [], snapshot_inicial=snap_base),
+            _subprocess=_FakeSubproc,
+        )
+        self.assertTrue(res_ok_explicito.ok)
+        self.assertEqual(res_ok_explicito.estado, EstadoResultado.SUCCESS)
+
+    def test_d4_deshacer_escena_sin_toggle_ciego_y_restaura_volumen(self):
+        rm = ResourceManager(
+            perfil_inicial="DEFAULT",
+            lector_sensores=lambda: {"ram_disponible_mb": 8000, "cpu_uso_pct": 10.0},
+            lector_ventana_activa=lambda: None,
+            lector_clientes=lambda: [],
+            lector_procesos=lambda: None,
+        )
+        gestor = GestorRecibos()
+        ws_actual = [1]
+        vol_calls: list[tuple[str, int]] = []
+        toggles: list[str] = []
+
+        class _FakeHypr:
+            @staticmethod
+            def obtener_escritorio_activo():
+                return ws_actual[0]
+
+            @staticmethod
+            def buscar_ventanas_por_clase(clase: str):
+                return []
+
+            @staticmethod
+            def mover_ventana_por_address(addr: str, ws: int) -> bool:
+                return True
+
+            @staticmethod
+            def lanzar_app(clase: str) -> None:
+                pass
+
+            @staticmethod
+            def cambiar_escritorio(ws: int) -> str:
+                ws_actual[0] = ws
+                return "ok"
+
+            @staticmethod
+            def verificar_escritorio_activo(ws: int):
+                return (ws_actual[0] == ws, ws_actual[0])
+
+        class _FakeAudio:
+            @staticmethod
+            def obtener_volumen():
+                return 55
+
+            @staticmethod
+            def ajustar_volumen(accion: str, porcentaje: int = 10, aplicacion=None) -> str:
+                vol_calls.append((accion, porcentaje))
+                return f"Volumen al {porcentaje}%."
+
+        class _FakeAeriNoDisponible:
+            @staticmethod
+            def ejecutar_comando_aeri(cmd: str, **kwargs):
+                if cmd == "toggle":
+                    toggles.append(cmd)
+                return SimpleNamespace(ok=False, evidencia={})
+
+            @staticmethod
+            def iniciar_aeri(url=None):
+                return SimpleNamespace(ok=True)
+
+            @staticmethod
+            def reproducir_musica_aeri(**kwargs):
+                return SimpleNamespace(ok=True)
+
+        res = escenas.activar_escena(
+            "modo estudio",
+            resource_manager=rm,
+            recibos=gestor,
+            _hyprland=_FakeHypr,
+            _audio=_FakeAudio,
+            _aeri=_FakeAeriNoDisponible,
+            _sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(vol_calls, [("setear", 35)])
+
+        res_undo = escenas.deshacer_escena(
+            res.evidencia["recibo_id"],
+            resource_manager=rm,
+            recibos=gestor,
+            _hyprland=_FakeHypr,
+            _audio=_FakeAudio,
+            _aeri=_FakeAeriNoDisponible,
+        )
+        self.assertTrue(res_undo.ok)
+        self.assertEqual(toggles, [])
+        self.assertEqual(res_undo.evidencia["aeri_restaurado"], "omitido_no_disponible")
+        self.assertEqual(res_undo.evidencia["volumen_restaurado"], 55)
+        self.assertIs(res_undo.evidencia["volumen_ok"], True)
+        self.assertEqual(vol_calls, [("setear", 35), ("setear", 55)])
+
+    def test_d5_activar_escena_reintenta_ventana_y_reporta_parcial(self):
+        rm = ResourceManager(
+            perfil_inicial="DEFAULT",
+            lector_sensores=lambda: {"ram_disponible_mb": 8000, "cpu_uso_pct": 10.0},
+            lector_ventana_activa=lambda: None,
+            lector_clientes=lambda: [],
+            lector_procesos=lambda: None,
+        )
+        gestor = GestorRecibos()
+        ws_actual = [1]
+        busquedas: dict[str, int] = {}
+        movidas: list[tuple[str, int]] = []
+        sleeps: list[float] = []
+
+        class _FakeHyprRetry:
+            @staticmethod
+            def obtener_escritorio_activo():
+                return ws_actual[0]
+
+            @staticmethod
+            def buscar_ventanas_por_clase(clase: str):
+                n = busquedas.get(clase, 0) + 1
+                busquedas[clase] = n
+                # code aparece recién en el 2.º intento tras lanzarse (1.ª llamada es pre-lanzamiento)
+                if clase == "code" and n >= 3:
+                    return [{"address": "0xcode2", "class": "code"}]
+                return []
+
+            @staticmethod
+            def mover_ventana_por_address(addr: str, ws: int) -> bool:
+                movidas.append((addr, ws))
+                return True
+
+            @staticmethod
+            def lanzar_app(clase: str) -> None:
+                pass
+
+            @staticmethod
+            def cambiar_escritorio(ws: int) -> str:
+                ws_actual[0] = ws
+                return "ok"
+
+            @staticmethod
+            def verificar_escritorio_activo(ws: int):
+                return (True, ws_actual[0])
+
+        class _FakeAudioOk:
+            @staticmethod
+            def obtener_volumen():
+                return 50
+
+            @staticmethod
+            def ajustar_volumen(accion: str, porcentaje: int = 10, aplicacion=None) -> str:
+                return f"Volumen al {porcentaje}%."
+
+        class _FakeAeriOk:
+            @staticmethod
+            def ejecutar_comando_aeri(cmd: str, **kwargs):
+                return SimpleNamespace(ok=True, evidencia={"snapshot": {"playing": False}})
+
+            @staticmethod
+            def iniciar_aeri(url=None):
+                return SimpleNamespace(ok=True)
+
+            @staticmethod
+            def reproducir_musica_aeri(**kwargs):
+                return SimpleNamespace(ok=True)
+
+        res_retry = escenas.activar_escena(
+            "modo estudio",
+            resource_manager=rm,
+            recibos=gestor,
+            _hyprland=_FakeHyprRetry,
+            _audio=_FakeAudioOk,
+            _aeri=_FakeAeriOk,
+            _espera_ventana_s=0.05,
+            _intentos_ventana=3,
+            _sleep_fn=sleeps.append,
+        )
+        self.assertTrue(res_retry.ok)
+        self.assertIn(("0xcode2", 2), movidas)
+        self.assertTrue(sleeps)
+
+        # Caso de fallo parcial en escritorio, volumen y Aeri -> conserva recibo_id para deshacer
+        class _FakeHyprFailWS(_FakeHyprRetry):
+            @staticmethod
+            def verificar_escritorio_activo(ws: int):
+                return (False, 9)
+
+        class _FakeAudioFail:
+            @staticmethod
+            def obtener_volumen():
+                return 40
+
+            @staticmethod
+            def ajustar_volumen(accion: str, porcentaje: int = 10, aplicacion=None) -> str:
+                return "Error ejecutando pamixer: fallo simulado"
+
+        class _FakeAeriFail(_FakeAeriOk):
+            @staticmethod
+            def reproducir_musica_aeri(**kwargs):
+                return SimpleNamespace(ok=False, estado=EstadoResultado.FAILURE, mensaje="sin aeri")
+
+        res_parcial = escenas.activar_escena(
+            "modo estudio",
+            resource_manager=rm,
+            recibos=gestor,
+            _hyprland=_FakeHyprFailWS,
+            _audio=_FakeAudioFail,
+            _aeri=_FakeAeriFail,
+            _sleep_fn=lambda _: None,
+        )
+        self.assertFalse(res_parcial.ok)
+        self.assertEqual(res_parcial.estado, EstadoResultado.FAILURE)
+        self.assertIs(res_parcial.evidencia["parcial"], True)
+        self.assertEqual(set(res_parcial.evidencia["fallos"]), {"escritorio", "volumen", "aeri"})
+        recibo_parcial = res_parcial.evidencia["recibo_id"]
+        self.assertTrue(recibo_parcial)
+
+        res_undo_parcial = escenas.deshacer_escena(
+            recibo_parcial,
+            resource_manager=rm,
+            recibos=gestor,
+            _hyprland=_FakeHyprRetry,
+            _audio=_FakeAudioOk,
+            _aeri=_FakeAeriOk,
+        )
+        self.assertTrue(res_undo_parcial.ok)
+        self.assertEqual(res_undo_parcial.evidencia["volumen_restaurado"], 40)
 
 
 if __name__ == "__main__":
