@@ -944,7 +944,7 @@ class TestEstadoSistemaYCatalogo48(unittest.TestCase):
 
     def test_tools_necesarias_y_clasificacion_48_comandos(self):
         todos = COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS
-        self.assertEqual(len(todos), 48)
+        self.assertEqual(len(todos), 52)
         self.assertEqual(clasificar_naturaleza_comando("buscar_archivos_recientes"), NaturalezaComando.INFORMATIVO)
         self.assertEqual(clasificar_naturaleza_comando("leer_contexto_escritorio"), NaturalezaComando.INFORMATIVO)
         self.assertEqual(clasificar_naturaleza_comando("abrir_archivo"), NaturalezaComando.OPERATIVO)

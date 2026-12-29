@@ -5,13 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import inspect
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 try:
     from resultado import EstadoResultado, Resultado, normalizar_resultado
     from services.llm import LLMToolDefinition
+    from services import escenas as _escenas_svc
+    from services import musica_aeri as _musica_aeri_svc
     from tools.permisos_f01 import (
         mensaje_confirmacion_voz,
         solicitar_confirmacion_conversacional,
@@ -21,6 +23,8 @@ except ModuleNotFoundError as error:
         raise
     from server.resultado import EstadoResultado, Resultado, normalizar_resultado
     from server.services.llm import LLMToolDefinition
+    from server.services import escenas as _escenas_svc
+    from server.services import musica_aeri as _musica_aeri_svc
     from server.tools.permisos_f01 import (
         mensaje_confirmacion_voz,
         solicitar_confirmacion_conversacional,
@@ -379,3 +383,149 @@ class CatalogoTools:
             evidencia=evidencia_podada if isinstance(evidencia_podada, dict) else {},
             estado=res_norm.estado,
         )
+
+
+class ArgsReproducirMusicaAeri(BaseModel):
+    """Argumentos tipados para reproducir o encolar música en Aeri."""
+
+    model_config = ConfigDict(extra="forbid")
+    consulta: str = ""
+    tipo: Literal["cancion", "artista", "genero", "animo", "playlist"] = "cancion"
+    encolar: bool = False
+    siguiente: bool = False
+    url: Optional[str] = None
+
+
+class ArgsControlAeri(BaseModel):
+    """Argumentos tipados para controlar Aeri (remote.rs / MPRIS)."""
+
+    model_config = ConfigDict(extra="forbid")
+    comando: Literal[
+        "toggle", "next", "prev", "set_volume", "volume_up",
+        "volume_down", "like", "dislike", "shuffle", "repeat",
+        "seek", "jump", "remove", "move", "get_playlists",
+        "add_to_playlist", "enqueue", "snapshot",
+    ]
+    valor: Optional[Any] = None
+    video_id: Optional[str] = None
+    playlist_id: Optional[str] = None
+    destino_index: Optional[int] = None
+    next_en_cola: bool = False
+    mode: Optional[Literal["off", "all", "one"]] = None
+
+
+class ArgsActivarEscena(BaseModel):
+    """Argumentos tipados para activar una escena determinista."""
+
+    model_config = ConfigDict(extra="forbid")
+    escena: Literal["modo estudio", "modo juego", "modo trabajo", "modo descanso"]
+    cerrar_distracciones: bool = False
+
+
+class ArgsDeshacerEscena(BaseModel):
+    """Argumentos tipados para deshacer una escena previa vía GestorRecibos."""
+
+    model_config = ConfigDict(extra="forbid")
+    recibo_id: Optional[str] = None
+
+
+def registrar_tools_u54(catalogo: CatalogoTools) -> CatalogoTools:
+    """Registra en CatalogoTools las herramientas tipadas de Aeri y Escenas (U-5.4)."""
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="reproducir_musica_aeri",
+            descripcion="Busca y reproduce o encola música (canción, artista, género, ánimo o playlist) en Aeri (ytm-rs) sin abrir navegador.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "consulta": {"type": "string", "description": "Canción, artista, género, ánimo o nombre de playlist."},
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["cancion", "artista", "genero", "animo", "playlist"],
+                        "description": "Tipo de búsqueda musical.",
+                    },
+                    "encolar": {"type": "boolean", "description": "Si True, agrega a la cola en lugar de reemplazar."},
+                    "siguiente": {"type": "boolean", "description": "Si True, encola como siguiente tema."},
+                    "url": {"type": "string", "description": "Deep-link HTTPS opcional de YouTube / YouTube Music."},
+                },
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=_musica_aeri_svc.reproducir_musica_aeri,
+            modelo_args=ArgsReproducirMusicaAeri,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="control_aeri",
+            descripcion="Controla Aeri (ytm-rs) por WebSocket local o MPRIS: toggle, next, prev, volumen, like, shuffle, repeat, cola y playlists.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "comando": {
+                        "type": "string",
+                        "enum": [
+                            "toggle", "next", "prev", "set_volume", "volume_up",
+                            "volume_down", "like", "dislike", "shuffle", "repeat",
+                            "seek", "jump", "remove", "move", "get_playlists",
+                            "add_to_playlist", "enqueue", "snapshot",
+                        ],
+                    },
+                    "valor": {"description": "Valor numérico opcional (volumen, posición o índice)."},
+                    "video_id": {"type": "string", "description": "ID de video para enqueue o add_to_playlist."},
+                    "playlist_id": {"type": "string", "description": "ID de playlist para add_to_playlist."},
+                    "destino_index": {"type": "integer", "description": "Índice destino para move."},
+                    "next_en_cola": {"type": "boolean", "description": "Para enqueue, insertar a continuación."},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["off", "all", "one"],
+                        "description": "Modo de repetición para repeat.",
+                    },
+                },
+                "required": ["comando"],
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=_musica_aeri_svc.ejecutar_comando_aeri,
+            modelo_args=ArgsControlAeri,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="activar_escena",
+            descripcion="Activa una escena determinista (modo estudio, modo juego, modo trabajo, modo descanso) coordinando perfil, ventanas, audio y Aeri.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "escena": {
+                        "type": "string",
+                        "enum": ["modo estudio", "modo juego", "modo trabajo", "modo descanso"],
+                    },
+                    "cerrar_distracciones": {
+                        "type": "boolean",
+                        "description": "Si True, cierra aplicaciones distractoras (requiere confirmación F-01).",
+                    },
+                },
+                "required": ["escena"],
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=_escenas_svc.activar_escena,
+            modelo_args=ArgsActivarEscena,
+            requiere_confirmacion_dinamica=_escenas_svc.verificar_confirmacion_escena,
+            acepta_confirmacion_interna=True,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="deshacer_escena",
+            descripcion="Revierte la última escena activada restaurando perfil, escritorio y reproducción de Aeri.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "recibo_id": {"type": "string", "description": "ID opcional del recibo de escena a revertir."},
+                },
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=_escenas_svc.deshacer_escena,
+            modelo_args=ArgsDeshacerEscena,
+        )
+    )
+    return catalogo

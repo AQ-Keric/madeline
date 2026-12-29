@@ -99,7 +99,11 @@ class GestorRecibos:
             self._recibos[recibo_id] = recibo
             return recibo
 
-    def obtener(self, recibo_id: Optional[str] = None) -> Optional[ReciboReversible]:
+    def obtener(
+        self,
+        recibo_id: Optional[str] = None,
+        prefijo_accion: Optional[str] = None,
+    ) -> Optional[ReciboReversible]:
         """Devuelve el recibo indicado o el último vigente no consumido."""
         with self._lock:
             ahora = self._reloj()
@@ -108,6 +112,8 @@ class GestorRecibos:
                 rec = self._recibos.get(recibo_id)
                 if rec is None or (ahora - rec.timestamp) > rec.ttl_s:
                     return None
+                if prefijo_accion is not None and not rec.accion.startswith(prefijo_accion):
+                    return None
                 return rec
             vigentes = [
                 (idx, rec)
@@ -115,6 +121,7 @@ class GestorRecibos:
                 if not rec.consumido
                 and rec.recibo_id not in self._en_reversion
                 and (ahora - rec.timestamp) <= rec.ttl_s
+                and (prefijo_accion is None or rec.accion.startswith(prefijo_accion))
             ]
             if not vigentes:
                 return None

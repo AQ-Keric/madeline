@@ -51,7 +51,9 @@ import recados  # noqa: E402
 import teclado_control  # noqa: E402
 from services import archivos  # noqa: E402
 from services import contexto_escritorio  # noqa: E402
+from services import escenas  # noqa: E402
 from services import hyprland  # noqa: E402
+from services import musica_aeri  # noqa: E402
 from services import tts as _tts  # noqa: E402
 from services.resource_manager import obtener_resource_manager  # noqa: E402
 from tools import (  # noqa: E402
@@ -60,6 +62,13 @@ from tools import (  # noqa: E402
     NivelPermiso,
     args_canonicos,
     solicitar_confirmacion_conversacional,
+)
+from tools.catalogo import (  # noqa: E402
+    ArgsActivarEscena,
+    ArgsControlAeri,
+    ArgsDeshacerEscena,
+    ArgsReproducirMusicaAeri,
+    registrar_tools_u54,
 )
 
 from services.llm import (
@@ -2436,6 +2445,8 @@ DICCIONARIO_APPS = {
     "claude": "claude-desktop",
 
     # --- Multimedia y descargas ---
+    "aeri": "ytm-rs",
+    "ytm-rs": "ytm-rs",
     "vlc": "vlc",
     "mpv": "mpv",
     "qbittorrent": "qbittorrent",
@@ -2527,6 +2538,7 @@ COMANDOS_APERTURA = {
     "speedtest": "flatpak run xyz.ketok.Speedtest",
     "jdownloader": "JDownloader",
     "motrix": "/opt/Motrix/motrix",
+    "ytm-rs": "ytm-rs",
     "rstudio": "/usr/lib/rstudio/rstudio",
     "sublime": "flatpak run com.sublimetext.three",
     "staruml": "/opt/StarUML/staruml",
@@ -2589,6 +2601,7 @@ PROCESOS_CIERRE = {
 
 CLASES_VENTANA = {
     "zen-browser": "zen",
+    "ytm-rs": "ytm-rs",  # StartupWMClass=ytm-rs
 }
 
 
@@ -3799,6 +3812,7 @@ def _construir_catalogo_tools() -> CatalogoTools:
         )
     )
 
+    registrar_tools_u54(catalogo)
     return catalogo
 
 
@@ -3898,18 +3912,7 @@ def normalizar_terminos(texto: str) -> str:
     return " ".join(palabras)
 
 
-RUTINAS = {
-    "modo juego": [
-        ("cerrar_aplicacion", {"app_name": "discord"}),
-        ("cerrar_aplicacion", {"app_name": "navegador"}),
-        ("abrir_aplicacion", {"app_name": "steam"}),
-    ],
-    "modo trabajo": [
-        ("abrir_aplicacion", {"app_name": "navegador"}),
-        ("abrir_aplicacion", {"app_name": "vscode"}),
-        ("abrir_aplicacion", {"app_name": "discord", "escritorio": 2}),
-    ],
-}
+RUTINAS = {}
 
 
 def extraer_pedido_analisis_pantalla(texto_original: str):
@@ -5022,6 +5025,7 @@ RESPUESTAS_COMPLETAS = (
     "mostrar_avatar",
     "buscar_archivos_recientes", "abrir_archivo", "mover_archivo",
     "deshacer_movimiento_archivo", "leer_contexto_escritorio",
+    "reproducir_musica_aeri", "control_aeri", "activar_escena", "deshacer_escena",
 )
 
 
@@ -5290,6 +5294,18 @@ TEMAS_TOOLS_CATALOGO = {
         ("portapapeles", "clipboard", "copie", "copiado", "ventana activa",
          "texto seleccionado", "lo que copie"),
         ("leer_contexto_escritorio",),
+    ),
+    "musica_aeri": (
+        ("aeri", "ytm-rs", "encola", "encolar", "playlist", "me gusta",
+         "like", "dislike", "shuffle", "aleatorio", "repetir", "repite", "cola",
+         "pon musica", "ponme", "pon una", "pon algo", "reproduce", "reproducir"),
+        ("reproducir_musica_aeri", "control_aeri"),
+    ),
+    "escenas": (
+        ("modo estudio", "modo juego", "modo trabajo", "modo descanso",
+         "estudio", "juego", "trabajo", "descanso",
+         "escena", "deshacer escena", "deshaz escena"),
+        ("activar_escena", "deshacer_escena"),
     ),
 }
 
@@ -5639,6 +5655,10 @@ def ejecutar_comando_local(nombre: str, args: dict):
         "mover_archivo": _ArgsMoverArchivo,
         "deshacer_movimiento_archivo": _ArgsDeshacerMovimientoArchivo,
         "leer_contexto_escritorio": _ArgsLeerContextoEscritorio,
+        "reproducir_musica_aeri": ArgsReproducirMusicaAeri,
+        "control_aeri": ArgsControlAeri,
+        "activar_escena": ArgsActivarEscena,
+        "deshacer_escena": ArgsDeshacerEscena,
     }
     if nombre in _modelos_args_catalogo:
         if not isinstance(args, dict):
@@ -5672,6 +5692,21 @@ def ejecutar_comando_local(nombre: str, args: dict):
             return archivos.mover_archivo(**args_validados)
         if nombre == "deshacer_movimiento_archivo":
             return archivos.deshacer_movimiento_archivo(**args_validados)
+        if nombre == "reproducir_musica_aeri":
+            return musica_aeri.reproducir_musica_aeri(**args_validados)
+        if nombre == "control_aeri":
+            return musica_aeri.ejecutar_comando_aeri(**args_validados)
+        if nombre == "activar_escena":
+            autorizado_esc = (
+                _confirmacion_f01_activa.get()
+                == ("activar_escena", args_canonicos(args_validados))
+            )
+            return escenas.activar_escena(
+                **args_validados,
+                _confirmado_f01=autorizado_esc,
+            )
+        if nombre == "deshacer_escena":
+            return escenas.deshacer_escena(**args_validados)
         return contexto_escritorio.leer_contexto_escritorio(**args_validados)
 
     return Resultado(
@@ -6021,6 +6056,18 @@ def procesar_repeticion_accion(origen: str = "pc") -> tuple[bool, str]:
                 gestor_estado_conversacional,
                 origen,
                 "abrir_archivo",
+                args,
+                motivo=motivo_conf,
+            )
+            return True, res_conf.mensaje
+
+    if cmd == "activar_escena":
+        requiere_conf, motivo_conf = escenas.verificar_confirmacion_escena(args)
+        if requiere_conf:
+            res_conf = solicitar_confirmacion_conversacional(
+                gestor_estado_conversacional,
+                origen,
+                "activar_escena",
                 args,
                 motivo=motivo_conf,
             )

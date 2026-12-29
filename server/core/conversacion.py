@@ -2,7 +2,7 @@
 
 Centraliza en un único gestor multiorigen (`GestorEstadoConversacional`):
 - Historial de turnos por origen (`pc`, `telefono`) con políticas de vigencia.
-- Acción local reciente con clasificación semántica exhaustiva (48 comandos).
+- Acción local reciente con clasificación semántica exhaustiva (52 comandos).
 - Confirmación pendiente atómica con resolución prioritaria de cancelación.
 - Último resultado y entidades activas acotadas (LRU).
 - Instantáneas (`InstantaneaEstadoConversacional`) profundamente inmutables.
@@ -89,6 +89,7 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
     "abrir_archivo",
     "abrir_pestanas_busqueda",
     "abrir_radio_musica",
+    "activar_escena",
     "actualizar_sistema",
     "agregar_recado",
     "ajustar_volumen",
@@ -99,11 +100,13 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
     "cerrar_aplicacion",
     "cerrar_todo",
     "conectar_bluetooth",
+    "control_aeri",
     "control_energia",
     "control_multimedia",
     "controlar_bluetooth",
     "crear_evento",
     "desconectar_bluetooth",
+    "deshacer_escena",
     "deshacer_movimiento_archivo",
     "energia",
     "memoria_guardar",
@@ -115,6 +118,7 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
     "radio_musica",
     "recordatorio",
     "reiniciar_servidor",
+    "reproducir_musica_aeri",
     "tomar_captura",
     "volumen",
 })
@@ -122,7 +126,7 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_INFORMATIVOS)
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_OPERATIVOS)
 assert COMANDOS_INFORMATIVOS.isdisjoint(COMANDOS_OPERATIVOS)
-assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 48
+assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 52
 
 PATRON_CONFIRMAR = re.compile(
     r"\b(s[ií]|confirmo|dale|procede|afirmativo|adelante|hazlo|hágalo|hagalo)\b",
@@ -150,7 +154,7 @@ def calcular_edad(timestamp: float, ahora: Optional[float] = None) -> float:
 
 
 def clasificar_naturaleza_comando(comando: str) -> NaturalezaComando:
-    """Clasifica un comando según el catálogo canónico de 48 comandos."""
+    """Clasifica un comando según el catálogo canónico de 52 comandos."""
     if comando in COMANDOS_CONTROL_CONFIRMACION:
         return NaturalezaComando.CONTROL_CONFIRMACION
     if comando in COMANDOS_INFORMATIVOS:
