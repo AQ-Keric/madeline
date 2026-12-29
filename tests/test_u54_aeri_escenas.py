@@ -1303,6 +1303,167 @@ class TestU54AeriEscenas(unittest.TestCase):
         self.assertTrue(res_undo_parcial.ok)
         self.assertEqual(res_undo_parcial.evidencia["volumen_restaurado"], 40)
 
+    # ------------------------------------------------------------
+    # 9. Regresiones de limpieza unificada de colisiones y solapamientos
+    # ------------------------------------------------------------
+
+    def test_limpieza_musica_aeri_sin_colision_radio(self):
+        import madeline_server
+
+        for frase in (
+            "pon música de Celeste",
+            "ponme música lofi",
+            "reproduce música para estudiar",
+        ):
+            with self.subTest(router_especifico=frase):
+                self.assertEqual(madeline_server.router_local(frase), [])
+
+        esperadas = {"reproducir_musica_aeri", "control_aeri", "info_cancion"}
+        for frase in (
+            "pon música de Celeste",
+            "ponme música lofi",
+            "quiero escuchar Daft Punk",
+        ):
+            with self.subTest(tools_musica=frase):
+                nombres = {t["function"]["name"] for t in madeline_server.tools_necesarias(frase)}
+                self.assertTrue(esperadas <= nombres, nombres)
+                self.assertNotIn("abrir_radio_musica", nombres)
+                self.assertNotIn("control_multimedia", nombres)
+
+        for frase_generica in (
+            "pon música",
+            "¿puedes poner música?",
+            "¿quieres poner algo de música?",
+            "Madeline, con algo de música",
+            "pon música por favor",
+        ):
+            with self.subTest(router_generico=frase_generica):
+                self.assertEqual(
+                    madeline_server.router_local(frase_generica),
+                    [("radio_musica", {})],
+                )
+
+        with (
+            mock.patch.object(
+                madeline_server.musica_aeri,
+                "reproducir_musica_aeri",
+                return_value="ok_aeri",
+            ) as mock_aeri,
+            mock.patch.object(madeline_server, "abrir_radio_musica") as mock_radio,
+        ):
+            res = madeline_server.ejecutar_comando_local("radio_musica", {})
+        self.assertEqual(res, "ok_aeri")
+        mock_aeri.assert_called_once_with("")
+        mock_radio.assert_not_called()
+
+    def test_limpieza_escenas_compuesto_y_deshacer_generico(self):
+        import madeline_server
+        from core.agente import requiere_modo_agente
+
+        self.assertEqual(
+            madeline_server.router_local("abre steam en modo juego"),
+            [("activar_escena", {"escena": "modo juego", "cerrar_distracciones": False})],
+        )
+        self.assertEqual(
+            madeline_server.router_local("Madeline, modo trabajo"),
+            [("activar_escena", {"escena": "modo trabajo", "cerrar_distracciones": False})],
+        )
+        self.assertEqual(
+            madeline_server.router_local("activa modo estudio y pon música lofi"),
+            [],
+        )
+
+        nombres_compuesto = [
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("activa modo estudio y pon música lofi")
+        ]
+        self.assertIn("activar_escena", nombres_compuesto)
+        self.assertIn("reproducir_musica_aeri", nombres_compuesto)
+        defs_compuesto = madeline_server.catalogo_tools.definiciones_llm(nombres_compuesto)
+        self.assertTrue(
+            requiere_modo_agente("activa modo estudio y pon música lofi", defs_compuesto)
+        )
+
+        nombres_cierre = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("activa modo juego cerrando distracciones")
+        }
+        self.assertIn("activar_escena", nombres_cierre)
+        self.assertNotIn("cerrar_aplicacion", nombres_cierre)
+        self.assertNotIn("abrir_aplicacion", nombres_cierre)
+
+        nombres_deshaz = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("deshaz eso")
+        }
+        self.assertIn("deshacer_movimiento_archivo", nombres_deshaz)
+        self.assertIn("deshacer_escena", nombres_deshaz)
+
+        nombres_undo_escena = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("deshacer escena")
+        }
+        self.assertIn("deshacer_escena", nombres_undo_escena)
+        self.assertNotIn("buscar_archivos_recientes", nombres_undo_escena)
+        self.assertNotIn("abrir_archivo", nombres_undo_escena)
+        self.assertNotIn("mover_archivo", nombres_undo_escena)
+
+        nombres_undo_archivo = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("deshacer el movimiento del archivo")
+        }
+        self.assertIn("deshacer_movimiento_archivo", nombres_undo_archivo)
+        self.assertNotIn("deshacer_escena", nombres_undo_archivo)
+
+    def test_limpieza_archivos_contexto_y_sistema(self):
+        import madeline_server
+
+        self.assertEqual(
+            madeline_server.router_local("búscame imágenes de mis descargas"),
+            [],
+        )
+        self.assertEqual(
+            madeline_server.router_local("búscame imágenes de gatos"),
+            [("abrir_pestanas_busqueda", {"consulta": "gatos", "tipo": "imagenes"})],
+        )
+
+        nombres_desc = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("busca mis imágenes descargadas")
+        }
+        self.assertIn("buscar_archivos_recientes", nombres_desc)
+        self.assertNotIn("buscar_en_web", nombres_desc)
+        self.assertNotIn("abrir_pestanas_busqueda", nombres_desc)
+
+        nombres_mover_pdf = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("mueve el archivo pdf")
+        }
+        self.assertNotIn("mover_ventana", nombres_mover_pdf)
+        self.assertNotIn("cambiar_escritorio", nombres_mover_pdf)
+
+        nombres_abrir_pdf = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("abre el último pdf")
+        }
+        self.assertNotIn("abrir_aplicacion", nombres_abrir_pdf)
+
+        nombres_ventana = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("¿qué ventana tengo abierta?")
+        }
+        self.assertIn("leer_contexto_escritorio", nombres_ventana)
+        self.assertNotIn("analizar_pantalla", nombres_ventana)
+        self.assertNotIn("tomar_captura", nombres_ventana)
+        self.assertNotIn("mover_ventana", nombres_ventana)
+        self.assertNotIn("cambiar_escritorio", nombres_ventana)
+
+        nombres_disco = {
+            t["function"]["name"]
+            for t in madeline_server.tools_necesarias("¿cuánto espacio queda en el disco?")
+        }
+        self.assertIn("estado_sistema", nombres_disco)
+
 
 if __name__ == "__main__":
     unittest.main()

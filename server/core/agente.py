@@ -36,6 +36,10 @@ TOOLS_AGENTICAS: frozenset[str] = frozenset({
     "mover_archivo",
     "deshacer_movimiento_archivo",
     "leer_contexto_escritorio",
+    "reproducir_musica_aeri",
+    "control_aeri",
+    "activar_escena",
+    "deshacer_escena",
 })
 
 _PATRON_TAREA_COMPUESTA = re.compile(

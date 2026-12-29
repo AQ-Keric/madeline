@@ -10,7 +10,7 @@ import unittest
 import entorno  # noqa: F401
 import madeline_server as j
 
-MUSICA = {"control_multimedia", "info_cancion", "abrir_radio_musica"}
+MUSICA = {"reproducir_musica_aeri", "control_aeri", "info_cancion"}
 
 
 def nombres(texto):
@@ -26,7 +26,10 @@ class TestTemasTools(unittest.TestCase):
             "qué está sonando ahora", "abre spotify y ponle algo", "¿quién canta esto?",
         ):
             with self.subTest(frase=frase):
-                self.assertTrue(MUSICA <= nombres(frase), nombres(frase))
+                seleccionadas = nombres(frase)
+                self.assertTrue(MUSICA <= seleccionadas, seleccionadas)
+                self.assertNotIn("abrir_radio_musica", seleccionadas)
+                self.assertNotIn("control_multimedia", seleccionadas)
 
     def test_otros_temas(self):
         casos = {

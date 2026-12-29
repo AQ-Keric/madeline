@@ -3947,6 +3947,13 @@ def extraer_pedido_pestanas(texto_original: str):
     más libres ('buscame fuentes sobre X y ábrelas') las agarra la
     herramienta de Groq, no esto."""
 
+    if re.search(
+        r"\b(?:descarg\w*|archivos?|carpetas?|local(?:es)?|mis\s+im[aá]genes)\b",
+        texto_original,
+        re.IGNORECASE,
+    ):
+        return None, None
+
     match = re.search(
         r"\b(?:b[uú]sca(?:me)?|abre|[aá]breme)\s+papers?\s+"
         r"(?:sobre|de|acerca de)\s+(.+)",
@@ -3974,15 +3981,22 @@ def es_pedido_de_musica(texto_original: str) -> bool:
     YouTube Music. No busca canciones puntuales por nombre; para eso
     ya no hay comando (ver charla con el usuario: se sacó adrede por
     ser demasiado complejo para el beneficio real)."""
-    return bool(re.search(
-        r"\b(?:"
-        r"pon(?:me)?|reproduc(?:e|ir|o)|toca|tocar|dame|"
+    _pref = r"^[¿¡]?\s*(?:oye\s+)?(?:madel\w*\s*[,.]?\s*)?(?:por\s+favor\s*,?\s*)?"
+    _cola = r"(?:\s+(?:por\s+favor|porfa|please|ahora|ya))*\s*[?.!¡¿]*$"
+    if re.search(
+        _pref
+        + r"(?:pon(?:me)?|reproduc(?:e|ir|o)|toca|tocar|dame|"
         r"quiero\s+escuchar|quiero\s+poner|voy\s+a\s+poner|"
-        r"(?:puedes|podr[ií]as|quieres)\s+poner"
-        r")\s+(?:algo\s+de\s+)?m[uú]sica\b",
+        r"(?:puedes|podr[ií]as|quieres)\s+poner)\s+(?:algo\s+de\s+)?m[uú]sica"
+        + _cola,
         texto_original,
         re.IGNORECASE,
-    )) or bool(re.search(r"\bmadeline[,\s]+con\s+algo\s+de\s+m[uú]sica\b", texto_original, re.IGNORECASE))
+    ):
+        return True
+    return bool(
+        "madeline" in texto_original.lower()
+        and re.search(_pref + r"con\s+algo\s+de\s+m[uú]sica" + _cola, texto_original, re.IGNORECASE)
+    )
 
 
 # Whisper a veces escribe "cinco minutos" en vez de "5 minutos".
@@ -4561,17 +4575,24 @@ def router_local(texto: str, origen: str = "pc", *, _solo_inspeccion: bool = Fal
     t = normalizar_terminos(t_crudo)
     comandos = []
 
+    t_sin_vocativo = re.sub(
+        r"^[¿¡]?\s*(?:oye\s+)?(?:madel\w*\s*[,.]?\s*)?(?:por\s+favor\s*,?\s*)?",
+        "",
+        t_crudo,
+    ).strip()
+    _tiene_segunda_orden = bool(
+        re.search(r"\b(?:y|e|luego|despu[eé]s)\b|[,;]", t_sin_vocativo)
+    )
     _omite_rutina = bool(
         re.search(
             r"\b(?:cierra|cerrar|cerrando|mata|matar|distracci\w*|apps?|aplicaciones|desha[cz]\w*|sal(?:ir)?|quita(?:r)?|revierte|revertir)\b",
             t,
         )
     )
-    if not _omite_rutina:
+    if not _omite_rutina and not _tiene_segunda_orden:
         for nombre_rutina, pasos in RUTINAS.items():
             if re.search(rf"\b{re.escape(nombre_rutina)}\b", t):
-                comandos.extend(pasos)
-                break
+                return list(pasos)
 
     clima = extraer_pedido_clima(t)
     if clima:
@@ -5202,7 +5223,7 @@ TEMAS_TOOLS = {
          "reproduc", "reanud", "despaus", "siguiente", "skip", "stop",
          "deten", "spotify", "youtube music", "yt music", "radio",
          "playlist", "artista", "canta", "album", r"rolas?\b"),
-        ("control_multimedia", "info_cancion", "abrir_radio_musica"),
+        ("info_cancion",),
     ),
     "volumen": (
         ("volumen", "silenci", "mute", "mutea", r"fuerte\b", "bajito",
@@ -5227,7 +5248,8 @@ TEMAS_TOOLS = {
     ),
     "sistema": (
         ("estado del sistema", "estado del pc", r"ram\b", "cpu", "procesador",
-         "como esta el pc", "como va el pc", "temperatura del pc"),
+         "como esta el pc", "como va el pc", "temperatura del pc",
+         r"discos?\b", r"espacio\b", r"gpu\b", r"vram\b", r"grafica\b"),
         ("estado_sistema",),
     ),
     "energia": (
@@ -5304,12 +5326,15 @@ TEMAS_TOOLS_CATALOGO = {
     ),
     "contexto_escritorio": (
         ("portapapeles", "clipboard", "copie", "copiado", "ventana activa",
+         "ventana abierta", "que ventana", "en que app", "en que aplicacion",
          "texto seleccionado", "lo que copie"),
         ("leer_contexto_escritorio",),
     ),
     "musica_aeri": (
-        ("aeri", "ytm-rs", "encola", "encolar", "a la cola", "en la cola",
-         "playlist", "dale like", "dar like", "dislike", "shuffle",
+        ("aeri", "ytm-rs", "musica", "cancion", "canciones", "artista", "album",
+         "rola", "rolas", "playlist", "sonando", "suena", "canta",
+         "encola", "encolar", "a la cola", "en la cola",
+         "like", "dale like", "dar like", "dislike", "shuffle",
          "modo aleatorio", "repetir cancion", "repetir playlist",
          "pon musica", "ponme musica", "pon una cancion", "pon algo de musica",
          "reproduce", "reproducir"),
@@ -5380,6 +5405,30 @@ PATRON_BUSQUEDA_FALLBACK = re.compile(
 )
 
 
+_PATRON_WEB_EXPLICITA = re.compile(
+    r"\b(?:internet|en\s+la\s+web|google|arxiv|papers?|p[aá]ginas?|sitios?|pesta[nñ]as?|noticias?|en\s+l[ií]nea)\b",
+    re.IGNORECASE,
+)
+_APPS_COLISION_ARCHIVOS = frozenset({
+    "archivos", "minecraft", "word", "excel", "calc", "writer",
+})
+_APPS_ESCENAS_POR_DEFECTO = frozenset({
+    "code", "vscode", "vs code", "visual studio code", "visual studio",
+    "zen", "zen browser", "navegador", "browser", "steam", "vesktop",
+    "discord", "desktop", "ytm-rs", "aeri",
+})
+
+
+def _menciona_app_explicita(t_clean: str, excluir: frozenset[str]) -> bool:
+    for clave in DICCIONARIO_APPS:
+        clave_norm = quitar_tildes(clave.lower()) if "quitar_tildes" in globals() else clave.lower()
+        if clave_norm in excluir:
+            continue
+        if re.search(rf"\b{re.escape(clave_norm)}\b", t_clean):
+            return True
+    return False
+
+
 def tools_necesarias(texto: str):
     """Envía a Groq solo los schemas de los temas que aparecen en el texto."""
     if es_pregunta_explicativa_o_hipotetica(texto) or es_orden_negada(texto):
@@ -5435,6 +5484,66 @@ def tools_necesarias(texto: str):
                 nombres.discard("cerrar_aplicacion")
             elif m_cerrar and not m_abrir:
                 nombres.discard("abrir_aplicacion")
+
+    # Unificación limpia de música: Aeri + info_cancion (sin abrir_radio_musica/control_multimedia)
+    if "musica" in temas or "musica_aeri" in temas_cat:
+        nombres.add("info_cancion")
+        for tool_name in ("reproducir_musica_aeri", "control_aeri"):
+            if tool_name not in vistos_cat:
+                vistos_cat.add(tool_name)
+                nombres_cat.append(tool_name)
+        nombres.discard("abrir_radio_musica")
+        nombres.discard("control_multimedia")
+
+    # Desambiguación: archivos vs web / apps / ventanas
+    if "archivos" in temas_cat:
+        if not _PATRON_WEB_EXPLICITA.search(texto):
+            nombres.discard("buscar_en_web")
+            nombres.discard("abrir_pestanas_busqueda")
+        if not _menciona_app_explicita(t_clean, _APPS_COLISION_ARCHIVOS):
+            nombres.discard("abrir_aplicacion")
+            nombres.discard("cerrar_aplicacion")
+        if not re.search(r"\b(?:ventana|ventanas|escritorio|workspace)\b", t_clean):
+            nombres.discard("mover_ventana")
+            nombres.discard("cambiar_escritorio")
+
+    # Desambiguación: escenas vs apps
+    if "escenas" in temas_cat:
+        if not _menciona_app_explicita(t_clean, _APPS_ESCENAS_POR_DEFECTO):
+            nombres.discard("abrir_aplicacion")
+            nombres.discard("cerrar_aplicacion")
+
+    # Desambiguación: "deshacer" / "deshaz" genérico o específico de escena/archivo
+    if re.search(r"\b(?:deshacer|deshaz)\b", t_clean):
+        _menciona_archivo = bool(re.search(
+            r"\b(?:archivo|archivos|movimiento|pdf|pdfs|documento|documentos|carpeta|carpetas|descarga|descargas)\b",
+            t_clean,
+        ))
+        _menciona_escena = bool(re.search(
+            r"\b(?:escena|modo\s+(?:estudio|juego|trabajo|descanso))\b",
+            t_clean,
+        ))
+        if not _menciona_archivo and not _menciona_escena:
+            for _tool_undo in ("deshacer_movimiento_archivo", "deshacer_escena"):
+                if _tool_undo not in vistos_cat:
+                    vistos_cat.add(_tool_undo)
+                    nombres_cat.append(_tool_undo)
+        elif _menciona_escena and not _menciona_archivo:
+            _quitar_archivos = {"buscar_archivos_recientes", "abrir_archivo", "mover_archivo"}
+            nombres_cat = [n for n in nombres_cat if n not in _quitar_archivos]
+            vistos_cat.difference_update(_quitar_archivos)
+
+    # Desambiguación: contexto escritorio vs pantalla / ventanas
+    if "contexto_escritorio" in temas_cat:
+        if not re.search(
+            r"\b(?:pantalla|captura|screenshot|pantallazo|que\s+ves|mira\s+esto|analiza\w*)\b",
+            t_clean,
+        ):
+            nombres.discard("analizar_pantalla")
+            nombres.discard("tomar_captura")
+        if not re.search(r"\b(?:mueve|mover|cambia|cambiar|escritorio|workspace)\b", t_clean):
+            nombres.discard("mover_ventana")
+            nombres.discard("cambiar_escritorio")
 
     esquemas = [
         tool for tool in tools
@@ -5603,7 +5712,7 @@ def ejecutar_comando_local(nombre: str, args: dict):
         return control_multimedia(**args)
 
     if nombre == "radio_musica":
-        return abrir_radio_musica()
+        return musica_aeri.reproducir_musica_aeri("")
 
     if nombre == "abrir_pestanas_busqueda":
         return abrir_pestanas_busqueda(**args)
