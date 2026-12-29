@@ -2,8 +2,8 @@
 
 **Estado del documento:** Referencia oficial y permanente de desarrollo  
 **Rama y commit base del repositorio:** `main` @ `d70f08504714f7f1d0ac01a5d8921c781830b1d7` (Stage 4 cerrado y publicado en `origin/main` @ `9819dae6b9d626a41466323269e08fe56c985509`; `U-5.1` publicada en `origin/main` en `81c5021` y `d3a5a987c53a7ccf46ed3bffae52e512eb96a8bf`; `U-5.2` publicada en `origin/main` en `c313cad`, `5ec954a` y `65f0be3`, `787/787 OK` y sonda E2E `4/4 PASS`; `U-5.3` publicada en `origin/main` en `ce4942b` y `c01e89f`, `800/800 OK` en `bwrap`, `13` pruebas en `tests/test_agente_u53.py`, `3/3` auditorías `RESUELTO`, sonda E2E real `PASS` con `gemini-helium` perfil `AGENT`, `thoughtSignature` reenviada sin HTTP `400`, `buscar_archivos_recientes` acotado a `2508.74 ms`, `0` fugas en `llm_metrics.jsonl` y `0` residuos; `U-5.4` publicada en `origin/main` en `78945cf` y `2bc8538` + parche de endurecimiento `D1–D6` validado: `824/824 OK` en `bwrap`, `0` infracciones, micro-sonda real Gemini `FAST` `gemini-3.5-flash-lite` HTTP `200` en `1523.5 ms` con los `4` schemas de `U-5.4`, y sonda real deep-link HTTPS `n61ULEU7CO0` en Aeri `v0.5.1` `PASS` sobre ventana única `ytm-rs`, `rc=0`, `0` residuos; commits publicados de endurecimiento `U-5.4` y refactor pre-`U-5.5`: `4bc4477`, `08914fa`, `413eb0d`, `d70f085`; `U-5.5` validada y lista para publicación en `origin/main`)
-**Etapa actual:** `Stage 5 — Sistema agéntico` **CERRADO** (`U-5.1`–`U-5.5` completadas; `U-5.1` publicada en `origin/main` en `81c5021` y `d3a5a98`; `U-5.2` publicada en `origin/main` en `c313cad`, `5ec954a` y `65f0be3`; `U-5.3` publicada en `origin/main` en `ce4942b` y `c01e89f`; `U-5.4` publicada en `origin/main` en `78945cf`, `2bc8538`, `4bc4477`, `08914fa`, `413eb0d`, `d70f085`; `U-5.5` cerrada y validada lista para publicación en `origin/main`; Stage 4 cerrado y publicado en `origin/main` @ `9819dae6b9d626a41466323269e08fe56c985509`)
-**Siguiente unidad prevista:** `Stage 6 — Control del entorno` (pendiente de autorización del usuario)
+**Etapa actual:** `Stage 6 — Control del entorno` (`U-6.1` **Cerrada y validada**: `849` pruebas `OK (skipped=1)` en `bwrap`, `0` infracciones, `3/3` auditorías `RESUELTO`, catálogo `26`/`33`/`51`; `Stage 5 — Sistema agéntico` **CERRADO** con `U-5.1`–`U-5.5` completadas: `U-5.1` publicada en `origin/main` en `81c5021` y `d3a5a98`; `U-5.2` publicada en `origin/main` en `c313cad`, `5ec954a` y `65f0be3`; `U-5.3` publicada en `origin/main` en `ce4942b` y `c01e89f`; `U-5.4` publicada en `origin/main` en `78945cf`, `2bc8538`, `4bc4477`, `08914fa`, `413eb0d`, `d70f085`; `U-5.5` cerrada y validada lista para publicación en `origin/main`; Stage 4 cerrado y publicado en `origin/main` @ `9819dae6b9d626a41466323269e08fe56c985509`)
+**Siguiente unidad prevista:** `Stage 6 — U-6.2` (sin iniciar; pendiente de autorización del usuario)
 
 ---
 
@@ -262,6 +262,19 @@ La eficiencia es un principio central: Python y herramientas deterministas resol
 - Operaciones autorizadas con archivos y sistema bajo política granular de permisos.
 - Percepción visual integrada como señal de verificación.
 - Verificación obligatoria de postcondiciones tras cada acción.
+
+#### Descomposición oficial de Stage 6 (`U-6.1`–`U-6.6`)
+
+| Unidad | Descripción | Estado |
+|---|---|---|
+| `U-6.1` | Saneamiento de tools heredadas (`actualizar_sistema` eliminada, `verificar_actualizaciones` solo lectura conservada, `buscar_en_web` vieja deshabilitada del catálogo activo hasta `U-6.6`, reparación de `bluetooth`, telemetría `usage` en `analizar_pantalla`) y cierre de residuales `U-5.5` (`B1` y borde `F-01` en desambiguación `cerrar_aplicacion`/`cerrar_todo`). | **Cerrada y validada** — `849` pruebas `OK (skipped=1)` en `bwrap` (`25.738s`, `0` infracciones, avatar intacto; único `skip` heredado de `scripts/benchmark_modelos_u55.py` no montado en `bwrap`), `tests/test_u61_saneamiento_tools.py`, `3/3` auditorías independientes (`madeline-arquitectura`, `madeline-seguridad`, `madeline-auditoria`) `RESUELTO`; nuevos conteos: `len(ms.tools)==26`, `len(catalogo_unificado_gemini())==33`, `COMANDOS==51`. |
+| `U-6.2` | Portapapeles completo (`wl-copy` + `wl-paste --primary`) y control de audio PipeWire (`wpctl`: cambio de sink audífonos ↔ parlantes con postcondición + mute/estado de micrófono). | Pendiente |
+| `U-6.3` | Escenas Hyprland v2 por workspaces (`si_ya_abierta`: `mover` / `nueva_ventana` / `ignorar` vía `hyprctl clients -j` + manejo de ventanas lentas/launchers), corrección del bug real donde `"abre <app> en el escritorio X"` abre en el escritorio actual pero afirma haberla abierto en X (verificación real de postcondición), cierre verificado de procesos (`F-03`, retirar `pkill -i -f`) y soporte opcional de No Molestar vía `swaync-client`. | Pendiente |
+| `U-6.4` | Lectura acotada de PDFs y documentos locales usando `pdftotext`/`pdfinfo` (`poppler`, ya instalados en el host, sin nuevas dependencias en `.venv`) + límites estrictos y protección anti prompt-injection. | Pendiente |
+| `U-6.5` | Temporizador / Pomodoro integrado con Noctalia (barra activa confirmada; JSON atómico + endpoint + aviso por voz y `notify-send`). | Pendiente |
+| `U-6.6` | Reconstrucción limpia y asíncrona de `buscar_en_web` v2 + suite E2E de cierre de Stage 6. | Pendiente |
+
+> **Diferido fuera de `U-6.1`–`U-6.6`:** automatización DOM/navegador con Playwright (`D-01`) queda diferida para después de Stage 6.
 
 ### Stage 7 — Autonomía y tareas persistentes
 - Gestor de tareas agénticas con ciclo de vida explícito (pendiente, en ejecución, esperando permiso, pausada, completada, fallida, cancelada).
