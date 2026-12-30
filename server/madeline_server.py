@@ -71,6 +71,7 @@ from tools.catalogo import (  # noqa: E402
     ArgsReproducirMusicaAeri,
     podar_evidencia,
     registrar_tools_u54,
+    registrar_tools_u62,
 )
 
 from services.llm import (
@@ -3798,6 +3799,7 @@ class _ArgsLeerContextoEscritorio(BaseModel):
     model_config = ConfigDict(extra="forbid")
     incluir_portapapeles: bool = True
     max_chars_portapapeles: int = 2000
+    incluir_seleccion_primaria: bool = False
 
 
 _TOOLS_LEGACY_LECTURA: frozenset[str] = frozenset({
@@ -3974,12 +3976,19 @@ def _construir_catalogo_tools() -> CatalogoTools:
     catalogo.registrar(
         EspecificacionTool(
             nombre="leer_contexto_escritorio",
-            descripcion="Consulta la ventana activa de Hyprland y opcionalmente el texto del portapapeles.",
+            descripcion=(
+                "Consulta la ventana activa de Hyprland y opcionalmente el texto del portapapeles "
+                "o de la selección primaria (texto subrayado con el mouse)."
+            ),
             parametros_schema={
                 "type": "object",
                 "properties": {
                     "incluir_portapapeles": {"type": "boolean", "description": "Si True, lee texto del portapapeles."},
                     "max_chars_portapapeles": {"type": "integer", "description": "Límite de caracteres del portapapeles (máx. 2000)."},
+                    "incluir_seleccion_primaria": {
+                        "type": "boolean",
+                        "description": "Si True, lee la selección primaria de Wayland (texto subrayado con el mouse).",
+                    },
                 },
             },
             nivel_permiso=NivelPermiso.LECTURA,
@@ -3990,6 +3999,7 @@ def _construir_catalogo_tools() -> CatalogoTools:
     )
 
     registrar_tools_u54(catalogo)
+    registrar_tools_u62(catalogo)
     return catalogo
 
 
@@ -4500,8 +4510,8 @@ PATRON_ORDEN_NEGADA = re.compile(
     r"^[¿¡]?\s*(?:oye\s+)?(?:madel\w*\s*,?\s*)?(?:por\s+favor\s*,?\s*)?"
     r"(?:no\s+|nunca\s+|jam[aá]s\s+)"
     r"(?:quiero(?:\s+que)?\s+|deseo(?:\s+que)?\s+|vayas\s+a\s+|te\s+ocurra\s+|se\s+te\s+ocurra\s+)?"
-    r"(?:abras?|cierres?|apagues?|reinicies?|subas?|bajes?|pongas?|cambies?|muevas?|ejecutes?|toques?|pauses?|silencies?|mutees?|deshagas?|"
-    r"abrir|cerrar|apagar|reiniciar|subir|bajar|poner|cambiar|mover|ejecutar|pausar|silenciar|mutear|deshacer)\b",
+    r"(?:abras?|cierres?|apagues?|reinicies?|subas?|bajes?|pongas?|cambies?|muevas?|pases?|ejecutes?|toques?|pauses?|silencies?|mutees?|desmutees?|copies?|leas?|deshagas?|"
+    r"abrir|cerrar|apagar|reiniciar|subir|bajar|poner|cambiar|mover|pasar|ejecutar|pausar|silenciar|mutear|desmutear|copiar|leer|deshacer)\b",
     re.IGNORECASE,
 )
 
@@ -5317,7 +5327,8 @@ RESPUESTAS_COMPLETAS = (
     "agregar_recado", "ver_recados", "borrar_recado", "ver_agenda", "crear_evento",
     "mostrar_avatar",
     "buscar_archivos_recientes", "abrir_archivo", "mover_archivo",
-    "deshacer_movimiento_archivo", "leer_contexto_escritorio",
+    "deshacer_movimiento_archivo", "leer_contexto_escritorio", "copiar_al_portapapeles",
+    "listar_salidas_audio", "cambiar_salida_audio", "controlar_microfono",
     "reproducir_musica_aeri", "control_aeri", "activar_escena", "deshacer_escena",
 )
 
@@ -5580,10 +5591,24 @@ TEMAS_TOOLS_CATALOGO = {
          "deshacer_movimiento_archivo"),
     ),
     "contexto_escritorio": (
-        ("portapapeles", "clipboard", "copie", "copiado", "ventana activa",
+        ("portapapeles", "clipboard", "copie", "copiado",
+         "copia esto", "copia este texto", "copia ese texto", "copiame esto",
+         "copia al portapapeles", "copiar al portapapeles",
+         "al portapapeles", "en el portapapeles", "seleccion primaria", "subrayado",
+         "subraye", "seleccionado", "seleccione", "ventana activa",
          "ventana abierta", "que ventana", "en que app", "en que aplicacion",
          "texto seleccionado", "lo que copie"),
-        ("leer_contexto_escritorio",),
+        ("leer_contexto_escritorio", "copiar_al_portapapeles"),
+    ),
+    "audio_entorno": (
+        ("salida de audio", "salidas de audio", "dispositivo de audio",
+         "dispositivos de audio", "cambia el audio", "pasa el audio",
+         "audio a los", "audio a las", "audio a mis", "audio a mi", "audio al",
+         "pon los parlantes", "pon los audifonos",
+         "pon los auriculares", "usar parlantes", "usar audifonos",
+         "cambiar a parlantes", "cambiar a audifonos", "hdmi",
+         "microfono", "microfonos", "mic"),
+        ("listar_salidas_audio", "cambiar_salida_audio", "controlar_microfono"),
     ),
     "musica_aeri": (
         ("aeri", "ytm-rs", "musica", "cancion", "canciones", "artista", "album",
@@ -5750,6 +5775,34 @@ def tools_necesarias(texto: str):
 
     if ("musica_aeri" in temas_cat or re.search(r"\b(?:aeri|ytm-rs)\b", t_clean)) and "volumen" in temas:
         nombres.discard("ajustar_volumen")
+
+    if "audio_entorno" in temas_cat:
+        if re.search(r"\b(?:microfonos?|mic)\b", t_clean) and not re.search(
+            r"\b(?:volumen|sonido|musica)\b", t_clean
+        ):
+            nombres.discard("ajustar_volumen")
+        if re.search(
+            r"\b(?:salida(?:s)?\s+de\s+audio|pasa\s+el\s+audio|audio\s+(?:a\s+los|a\s+las|a\s+mis|a\s+mi|al)|"
+            r"pon\s+los\s+parlantes|pon\s+los\s+audifonos|pon\s+los\s+auriculares|"
+            r"cambia\s+el\s+audio|cambiar\s+a|usar\s+parlantes|usar\s+audifonos)\b",
+            t_clean,
+        ) and not re.search(r"\b(?:bluetooth|conecta|desconecta|vincula)\b", t_clean):
+            nombres.discard("controlar_bluetooth")
+            nombres.discard("conectar_bluetooth")
+            nombres.discard("desconectar_bluetooth")
+        if not re.search(
+            r"\b(?:archivos?|descargas?|pdfs?|documentos?|carpetas?|baje|descargue|"
+            r"grabacion(?:es)?|mp3|wav|flac|ogg)\b",
+            t_clean,
+        ):
+            _tools_arch_excluir = {
+                "buscar_archivos_recientes",
+                "abrir_archivo",
+                "mover_archivo",
+                "deshacer_movimiento_archivo",
+            }
+            nombres_cat = [n for n in nombres_cat if n not in _tools_arch_excluir]
+            vistos_cat -= _tools_arch_excluir
 
     # Desambiguación: archivos vs web / apps / ventanas
     if "archivos" in temas_cat:
@@ -6187,6 +6240,10 @@ _TOOLS_REDACCION_PERSONALIDAD_FAST: frozenset[str] = frozenset({
     "mover_archivo",
     "deshacer_movimiento_archivo",
     "leer_contexto_escritorio",
+    "copiar_al_portapapeles",
+    "listar_salidas_audio",
+    "cambiar_salida_audio",
+    "controlar_microfono",
     "estado_sistema",
     "activar_escena",
     "deshacer_escena",

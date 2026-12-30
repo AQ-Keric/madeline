@@ -1730,7 +1730,7 @@ class TestU54AeriEscenas(unittest.TestCase):
 
         cat = madeline_server.catalogo_unificado_gemini()
         nombres = [t["function"]["name"] for t in cat]
-        self.assertEqual(len(cat), 33)
+        self.assertEqual(len(cat), 37)
         self.assertEqual(nombres, sorted(nombres))
         self.assertNotIn("abrir_radio_musica", nombres)
         self.assertNotIn("control_multimedia", nombres)
@@ -1749,7 +1749,7 @@ class TestU54AeriEscenas(unittest.TestCase):
         prov_groq = SimpleNamespace(nombre="groq")
         self.assertEqual(
             len(madeline_server.resolver_tools_para_proveedor(prov_gemini, "pon música de celeste")),
-            33,
+            37,
         )
         self.assertEqual(
             madeline_server.resolver_tools_para_proveedor(prov_gemini, "¿qué es flutter?"),
@@ -1761,7 +1761,7 @@ class TestU54AeriEscenas(unittest.TestCase):
         )
         self.assertLess(
             len(madeline_server.resolver_tools_para_proveedor(prov_groq, "pon música de celeste")),
-            33,
+            37,
         )
 
         # FAST vs AGENT con catálogo completo

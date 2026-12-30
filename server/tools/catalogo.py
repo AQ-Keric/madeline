@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 try:
     from resultado import EstadoResultado, Resultado, normalizar_resultado
     from services.llm import LLMToolDefinition
+    from services import audio as _audio_svc
+    from services import contexto_escritorio as _ctx_escritorio_svc
     from services import escenas as _escenas_svc
     from services import musica_aeri as _musica_aeri_svc
     from tools.permisos_f01 import (
@@ -24,6 +26,8 @@ except ModuleNotFoundError as error:
         raise
     from server.resultado import EstadoResultado, Resultado, normalizar_resultado
     from server.services.llm import LLMToolDefinition
+    from server.services import audio as _audio_svc
+    from server.services import contexto_escritorio as _ctx_escritorio_svc
     from server.services import escenas as _escenas_svc
     from server.services import musica_aeri as _musica_aeri_svc
     from server.tools.permisos_f01 import (
@@ -541,6 +545,99 @@ def registrar_tools_u54(catalogo: CatalogoTools) -> CatalogoTools:
             nivel_permiso=NivelPermiso.REVERSIBLE,
             ejecutor=_escenas_svc.deshacer_escena,
             modelo_args=ArgsDeshacerEscena,
+        )
+    )
+    return catalogo
+
+
+class ArgsCopiarPortapapeles(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    texto: str
+    primaria: bool = False
+
+
+class ArgsListarSalidasAudio(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ArgsCambiarSalidaAudio(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    destino: str
+
+
+class ArgsControlarMicrofono(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    accion: Literal["mutear", "desmutear", "estado"] = "estado"
+
+
+def registrar_tools_u62(catalogo: CatalogoTools) -> CatalogoTools:
+    """Registra las herramientas de portapapeles completo y audio PipeWire (Stage 6 — U-6.2)."""
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="copiar_al_portapapeles",
+            descripcion="Copia texto UTF-8 al portapapeles o a la selección primaria usando wl-copy.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "texto": {"type": "string", "description": "Texto a copiar (máx. 8000 caracteres)."},
+                    "primaria": {
+                        "type": "boolean",
+                        "description": "Si True, copia a la selección primaria de Wayland en vez del portapapeles.",
+                    },
+                },
+                "required": ["texto"],
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=_ctx_escritorio_svc.copiar_al_portapapeles,
+            modelo_args=ArgsCopiarPortapapeles,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="listar_salidas_audio",
+            descripcion="Lista las salidas de audio disponibles (PipeWire/PulseAudio) indicando cuál está activa.",
+            parametros_schema={"type": "object", "properties": {}},
+            nivel_permiso=NivelPermiso.LECTURA,
+            ejecutor=_audio_svc.listar_salidas_audio,
+            modelo_args=ArgsListarSalidasAudio,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="cambiar_salida_audio",
+            descripcion="Cambia la salida de audio predeterminada (por ejemplo: audífonos, parlantes, HDMI o nombre exacto) verificando el resultado.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "destino": {
+                        "type": "string",
+                        "description": "Salida deseada (audífonos, parlantes, hdmi, o nombre/descripción).",
+                    },
+                },
+                "required": ["destino"],
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=_audio_svc.cambiar_salida_audio,
+            modelo_args=ArgsCambiarSalidaAudio,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="controlar_microfono",
+            descripcion="Consulta el estado del micrófono predeterminado o lo mutea/desmutea vía wpctl verificando el resultado.",
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "accion": {
+                        "type": "string",
+                        "enum": ["mutear", "desmutear", "estado"],
+                        "description": "Acción sobre el micrófono predeterminado.",
+                    },
+                },
+            },
+            nivel_permiso=NivelPermiso.REVERSIBLE,
+            ejecutor=_audio_svc.controlar_microfono,
+            modelo_args=ArgsControlarMicrofono,
         )
     )
     return catalogo
