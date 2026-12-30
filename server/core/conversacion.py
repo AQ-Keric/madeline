@@ -2,7 +2,7 @@
 
 Centraliza en un único gestor multiorigen (`GestorEstadoConversacional`):
 - Historial de turnos por origen (`pc`, `telefono`) con políticas de vigencia.
-- Acción local reciente con clasificación semántica exhaustiva (52 comandos).
+- Acción local reciente con clasificación semántica exhaustiva (56 comandos).
 - Confirmación pendiente atómica con resolución prioritaria de cancelación.
 - Último resultado y entidades activas acotadas (LRU).
 - Instantáneas (`InstantaneaEstadoConversacional`) profundamente inmutables.
@@ -78,6 +78,7 @@ COMANDOS_INFORMATIVOS: frozenset[str] = frozenset({
     "leer_contexto_escritorio",
     "listar_salidas_audio",
     "memoria_consultar",
+    "obtener_perfil_musical",
     "reporte_clima",
     "respuesta_busqueda",
     "ver_agenda",
@@ -129,7 +130,7 @@ COMANDOS_OPERATIVOS: frozenset[str] = frozenset({
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_INFORMATIVOS)
 assert COMANDOS_CONTROL_CONFIRMACION.isdisjoint(COMANDOS_OPERATIVOS)
 assert COMANDOS_INFORMATIVOS.isdisjoint(COMANDOS_OPERATIVOS)
-assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 55
+assert len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS) == 56
 
 PATRON_CONFIRMAR = re.compile(
     r"\b(s[ií]|confirmo|dale|procede|afirmativo|adelante|hazlo|hágalo|hagalo)\b",
@@ -157,7 +158,7 @@ def calcular_edad(timestamp: float, ahora: Optional[float] = None) -> float:
 
 
 def clasificar_naturaleza_comando(comando: str) -> NaturalezaComando:
-    """Clasifica un comando según el catálogo canónico de 55 comandos."""
+    """Clasifica un comando según el catálogo canónico de 56 comandos."""
     if comando in COMANDOS_CONTROL_CONFIRMACION:
         return NaturalezaComando.CONTROL_CONFIRMACION
     if comando in COMANDOS_INFORMATIVOS:

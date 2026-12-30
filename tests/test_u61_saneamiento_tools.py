@@ -97,7 +97,7 @@ class TestU61SaneamientoTools(unittest.TestCase):
         nombres_cat = {t["function"]["name"] for t in madeline_server.catalogo_unificado_gemini()}
 
         self.assertEqual(len(madeline_server.tools), 26)
-        self.assertEqual(len(nombres_cat), 37)
+        self.assertEqual(len(nombres_cat), 38)
         self.assertNotIn("actualizar_sistema", nombres_tools)
         self.assertNotIn("actualizar_sistema", madeline_server.TOOLS_FUNCIONES)
         self.assertIsNone(madeline_server.catalogo_tools.obtener("actualizar_sistema"))
@@ -146,7 +146,7 @@ class TestU61SaneamientoTools(unittest.TestCase):
         self.assertEqual(madeline_server.resolver_tools_para_proveedor(prov_groq, frase_busqueda), [])
         res_gemini = madeline_server.resolver_tools_para_proveedor(prov_gemini, frase_busqueda)
         nombres_gemini = {t["function"]["name"] for t in res_gemini}
-        self.assertEqual(len(res_gemini), 37)
+        self.assertEqual(len(res_gemini), 38)
         self.assertNotIn("buscar_en_web", nombres_gemini)
 
         for frase in (

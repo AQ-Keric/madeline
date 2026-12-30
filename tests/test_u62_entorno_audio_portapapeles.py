@@ -578,11 +578,11 @@ class TestU62EntornoAudioPortapapeles(unittest.TestCase):
 
         cat = madeline_server.catalogo_unificado_gemini()
         nombres_cat = {t["function"]["name"] for t in cat}
-        self.assertEqual(len(cat), 37)
+        self.assertEqual(len(cat), 38)
         self.assertEqual(len(madeline_server.tools), 26)
         self.assertEqual(
             len(COMANDOS_CONTROL_CONFIRMACION | COMANDOS_INFORMATIVOS | COMANDOS_OPERATIVOS),
-            55,
+            56,
         )
         for tool in ("copiar_al_portapapeles", "listar_salidas_audio", "cambiar_salida_audio", "controlar_microfono"):
             self.assertIn(tool, nombres_cat)

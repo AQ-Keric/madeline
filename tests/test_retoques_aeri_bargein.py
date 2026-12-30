@@ -373,6 +373,14 @@ class _FailingSTTProvider(STTProvider):
 class TestAeriIntencionMusical(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
+        self._patch_env = mock.patch.dict(
+            os.environ,
+            {
+                "MADELINE_HISTORIAL_MUSICA_PATH": str(Path(self._tmpdir.name) / "historial_musica.json"),
+                "MADELINE_CACHE_LASTFM_PATH": str(Path(self._tmpdir.name) / "cache_lastfm.json"),
+            },
+        )
+        self._patch_env.start()
         self._patch_log = mock.patch.object(
             ms,
             "LOG_SIN_TEMA",
@@ -382,6 +390,7 @@ class TestAeriIntencionMusical(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._patch_log.stop()
+        self._patch_env.stop()
         self._tmpdir.cleanup()
 
     def test_normalizar_intencion_cancion_vs_artista_vs_genero_mood(self) -> None:

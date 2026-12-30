@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from typing import Any, Callable, Optional
+import unicodedata
 
 try:
     from resultado import EstadoResultado, Resultado
@@ -199,7 +200,11 @@ def leer_portapapeles(
     bruto = proc_texto.stdout or ""
     if isinstance(bruto, bytes):
         bruto = bruto.decode("utf-8", errors="replace")
-    limpio = bruto.replace("\x00", "")
+    limpio = "".join(
+        c
+        for c in bruto
+        if c in ("\n", "\r", "\t") or unicodedata.category(c) not in ("Cc", "Cf")
+    )
     largo_original = len(limpio)
     truncado = largo_original > tope
     texto = limpio[:tope]
@@ -391,10 +396,17 @@ def copiar_al_portapapeles(
     )
 
 
+_REGLA_FUENTES_ESCRITORIO = (
+    "Prioridad de fuentes: si el usuario dice 'lo que tengo seleccionado', "
+    "'seleccionado' o 'subrayado', usa Selección primaria (aunque exista texto "
+    "previo en Portapapeles); si dice 'copiado' o 'portapapeles', usa Portapapeles."
+)
+
+
 def leer_contexto_escritorio(
     incluir_portapapeles: bool = True,
     max_chars_portapapeles: int = MAX_CHARS_PORTAPAPELES,
-    incluir_seleccion_primaria: bool = False,
+    incluir_seleccion_primaria: bool = True,
     *,
     ventana_fn: Optional[Callable[[], Optional[dict[str, Any]]]] = None,
     runner: Optional[Callable[..., Any]] = None,
@@ -466,8 +478,20 @@ def leer_contexto_escritorio(
             partes.append("La selección primaria no contiene texto.")
         elif seleccion_primaria["motivo"] == "wl_paste_no_disponible":
             partes.append("La selección primaria no está disponible (falta wl-paste).")
+        elif seleccion_primaria["motivo"] == "portapapeles_vacio_o_error":
+            partes.append("No hay texto seleccionado en la selección primaria.")
         else:
             partes.append("No pude leer texto de la selección primaria.")
+
+    regla_fuentes = _REGLA_FUENTES_ESCRITORIO if (incluir_portapapeles and incluir_seleccion_primaria) else None
+    if regla_fuentes is not None:
+        partes.append(regla_fuentes)
+
+    seleccion_primaria_activa = bool(
+        seleccion_primaria
+        and seleccion_primaria.get("disponible")
+        and seleccion_primaria.get("texto")
+    )
 
     return Resultado(
         ok=True,
@@ -476,6 +500,8 @@ def leer_contexto_escritorio(
             "ventana": ventana,
             "portapapeles": portapapeles,
             "seleccion_primaria": seleccion_primaria,
+            "regla_fuentes": regla_fuentes,
+            "seleccion_primaria_activa": seleccion_primaria_activa,
         },
         estado=EstadoResultado.SUCCESS,
     )

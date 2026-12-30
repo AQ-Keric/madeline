@@ -32,6 +32,13 @@ except ModuleNotFoundError as error:
         raise
     from server.resultado import EstadoResultado, Resultado
 
+try:
+    from services import memoria_musica as _memoria_musica
+except ModuleNotFoundError as error:
+    if error.name != "services":
+        raise
+    from server.services import memoria_musica as _memoria_musica
+
 
 DEFAULT_AERI_WS_URL: str = "ws://127.0.0.1:26540"
 DEFAULT_AERI_BIN: str = "ytm-rs"
@@ -53,6 +60,8 @@ _PATRON_PLAYLIST_ID = re.compile(
 _MAX_BYTES_RESPUESTA_YTM: int = 2 * 1024 * 1024
 _URL_YTM_SEARCH: str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
 _URL_YTM_NEXT: str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
+_URL_YTM_BROWSE: str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+_PATRON_CHANNEL_ID = re.compile(r"^UC[A-Za-z0-9_-]{10,48}$")
 _YTM_CLIENT_VERSION: str = "1.20241201.01.00"
 _PARAMS_YTM_CANCIONES: str = "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
 _PATRON_DURACION_YTM = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
@@ -96,12 +105,30 @@ _PATRON_PREFIJO_ARTISTA = re.compile(
     r"^(?:canciones\s+de|temas\s+de|rolas\s+de|m[uú]sica\s+de|musica\s+de|algo\s+de)\s+",
     re.IGNORECASE,
 )
+_PATRON_RADIO_DE = re.compile(r"^(?:(?:una|la)\s+)?radio\s+de\s+(.+)$", re.IGNORECASE)
+_PREFIJOS_TOP_SONGS_NO_RADIO: tuple[str, ...] = ("PL", "OLAK", "RDAMPL", "RDCLAK")
 _STOPWORDS_ARTISTA: frozenset[str] = frozenset({
     "de", "del", "la", "las", "el", "los", "the", "and", "y", "of",
 })
 _MARCADORES_PRESENTING_TOP: tuple[str, ...] = (
-    "presenting ", "this is ", "top songs", "canciones principales", "exitos", "esenciales",
+    "presentando a ",
+    "presentando ",
+    "presenting ",
+    "this is ",
+    "top songs",
+    "canciones populares",
+    "canciones principales",
+    "exitos",
+    "esenciales",
 )
+_TITULOS_ESTANTE_CANCIONES_ARTISTA: frozenset[str] = frozenset({
+    "canciones",
+    "canciones populares",
+    "canciones principales",
+    "songs",
+    "top songs",
+    "popular songs",
+})
 
 COMANDOS_AERI_SOPORTADOS: frozenset[str] = frozenset({
     "toggle",
@@ -1007,6 +1034,11 @@ def _normalizar_texto_ytm(texto: str) -> str:
     return re.sub(r"\s+", " ", sin_tildes).strip()
 
 
+def _es_pedido_explicito_radio(texto: str) -> bool:
+    """True si el pedido del usuario menciona explícitamente la palabra 'radio'."""
+    return bool(re.search(r"\bradio\b", _normalizar_texto_ytm(texto)))
+
+
 def _normalizar_intencion_musica(consulta: str, tipo: str) -> tuple[str, str]:
     """Distingue intención puntual (cancion) vs artista en general vs género/ánimo."""
     texto = re.sub(r"\s+", " ", (consulta or "").strip())
@@ -1015,6 +1047,9 @@ def _normalizar_intencion_musica(consulta: str, tipo: str) -> tuple[str, str]:
         return "", tipo_norm
 
     if tipo_norm == "artista":
+        m_rad = _PATRON_RADIO_DE.match(texto)
+        if m_rad and m_rad.group(1).strip():
+            texto = m_rad.group(1).strip()
         limpio = _PATRON_PREFIJO_ARTISTA.sub("", texto).strip()
         return (limpio if limpio else texto), "artista"
 
@@ -1022,6 +1057,20 @@ def _normalizar_intencion_musica(consulta: str, tipo: str) -> tuple[str, str]:
         return texto, tipo_norm
 
     if tipo_norm == "cancion":
+        m_rad = _PATRON_RADIO_DE.match(texto)
+        if m_rad:
+            grupo = m_rad.group(1).strip()
+            grupo_norm = _normalizar_texto_ytm(grupo)
+            if grupo:
+                if (
+                    _PATRON_INTENCION_ANIMO_PARA.search(grupo_norm)
+                    or _PATRON_INTENCION_ANIMO_MOOD.search(grupo_norm)
+                ):
+                    return grupo, "animo"
+                if _PATRON_INTENCION_GENERO.search(grupo_norm):
+                    return grupo, "genero"
+                return grupo, "artista"
+
         texto_norm = _normalizar_texto_ytm(texto)
         if _PATRON_INTENCION_ANIMO_PARA.search(texto_norm) or _PATRON_INTENCION_ANIMO_MOOD.search(texto_norm):
             return texto, "animo"
@@ -1189,6 +1238,40 @@ def _es_playlist_o_radio_artista_oficial(item: Mapping[str, Any], consulta: str)
     return _coincide_playlist_oficial_artista(item, consulta)
 
 
+def _extraer_channel_id_endpoint(endpoint: Any) -> Optional[str]:
+    """Extrae browseEndpoint.browseId solo si es un channelId UC... válido."""
+    if not isinstance(endpoint, Mapping):
+        return None
+    browse_ep = endpoint.get("browseEndpoint")
+    if not isinstance(browse_ep, Mapping):
+        return None
+    cand = str(browse_ep.get("browseId") or "").strip()
+    if cand and _PATRON_CHANNEL_ID.fullmatch(cand):
+        return cand
+    return None
+
+
+def _es_radio_item(item: Mapping[str, Any]) -> bool:
+    """True si el item corresponde a una radio/mix continuo (RDEM/RDAM/RDAT, excluyendo RDCLAK/RDAMPL)."""
+    cat = str(item.get("categoria") or "").strip().lower()
+    tc = str(item.get("tipo_contenido") or "").strip().lower()
+    if cat == "radio" or tc == "radio":
+        return True
+    pid_raw = str(item.get("playlist_id") or item.get("browse_id") or "").strip()
+    pid_sin_vl = pid_raw[2:] if pid_raw.startswith("VL") else pid_raw
+    if pid_sin_vl.startswith(("RDCLAK", "RDAMPL")):
+        return False
+    return pid_sin_vl.startswith(("RDEM", "RDAM", "RDAT"))
+
+
+def _es_playlist_oficial_artista_no_radio(item: Mapping[str, Any], consulta: str) -> bool:
+    return _es_playlist_o_radio_artista_oficial(item, consulta) and not _es_radio_item(item)
+
+
+def _es_radio_oficial_artista(item: Mapping[str, Any], consulta: str) -> bool:
+    return _es_playlist_o_radio_artista_oficial(item, consulta) and _es_radio_item(item)
+
+
 def _es_playlist_presenting_o_top(item: Mapping[str, Any], consulta: str) -> bool:
     if not _es_playlist_o_radio_artista_oficial(item, consulta):
         return False
@@ -1332,7 +1415,10 @@ def _extraer_item_web_remix(
     if subtitulo_obj is None and isinstance(item.get("subtitle"), Mapping):
         subtitulo_obj = item.get("subtitle")
 
+    artist_browse_id: Optional[str] = None
     for ep in endpoints:
+        if artist_browse_id is None:
+            artist_browse_id = _extraer_channel_id_endpoint(ep)
         ev, ep_id, eb = _extraer_ids_endpoint_ytm(ep)
         if vid is None and ev is not None:
             vid = ev
@@ -1341,10 +1427,11 @@ def _extraer_item_web_remix(
         if bid is None and eb is not None:
             bid = eb
 
-    # Inspeccionar botones (ej. tarjeta de artista con Radio / Aleatorio / Reproducir)
+    # Inspeccionar botones (ej. tarjeta de artista con Aleatorio / Reproducir / Radio)
     desde_boton_radio = False
     botones = item.get("buttons")
     if isinstance(botones, list):
+        cand_shuffle: Optional[tuple[Optional[str], Optional[str], Optional[str]]] = None
         cand_radio: Optional[tuple[Optional[str], Optional[str], Optional[str]]] = None
         cand_otro: Optional[tuple[Optional[str], Optional[str], Optional[str]]] = None
         for btn in botones:
@@ -1372,26 +1459,40 @@ def _extraer_item_web_remix(
                 continue
             etq_norm = _normalizar_texto_ytm(etiqueta_btn)
             es_btn_radio = "radio" in etq_norm or bool(bp and bp.startswith("RDEM"))
+            es_btn_shuffle = any(k in etq_norm for k in ("aleatorio", "shuffle", "reproducir", "play"))
             if es_btn_radio and cand_radio is None:
                 cand_radio = (bv, bp, bb)
+            elif es_btn_shuffle and not (bp and bp.startswith("RDEM")) and cand_shuffle is None:
+                cand_shuffle = (bv, bp, bb)
             elif cand_otro is None:
                 cand_otro = (bv, bp, bb)
 
         if vid is None and pid is None and bid is None:
-            if cand_radio is not None:
+            if cand_shuffle is not None:
+                vid, pid, bid = cand_shuffle
+            elif cand_radio is not None:
                 vid, pid, bid = cand_radio
                 desde_boton_radio = True
             elif cand_otro is not None:
                 vid, pid, bid = cand_otro
-        elif vid is None and pid is None and cand_radio is not None:
-            bv, bp, bb = cand_radio
-            if bv is not None:
-                vid = bv
-            if bp is not None:
-                pid = bp
-                desde_boton_radio = True
-            if bid is None and bb is not None:
-                bid = bb
+        elif vid is None and pid is None:
+            if cand_shuffle is not None:
+                bv, bp, bb = cand_shuffle
+                if bv is not None:
+                    vid = bv
+                if bp is not None:
+                    pid = bp
+                if bid is None and bb is not None:
+                    bid = bb
+            elif cand_radio is not None:
+                bv, bp, bb = cand_radio
+                if bv is not None:
+                    vid = bv
+                if bp is not None:
+                    pid = bp
+                    desde_boton_radio = True
+                if bid is None and bb is not None:
+                    bid = bb
 
     url: Optional[str] = None
     if vid is not None:
@@ -1446,6 +1547,7 @@ def _extraer_item_web_remix(
         "video_id": vid,
         "playlist_id": playlist_id_out,
         "browse_id": bid,
+        "artist_browse_id": artist_browse_id,
         "title": titulo.strip()[:120],
         "artist": artista,
         "url": url_segura,
@@ -1526,19 +1628,22 @@ def _puntaje_item_web_remix(item: Mapping[str, Any], tipo: str, consulta: str = 
     )
 
     if tipo == "artista":
-        if _es_playlist_presenting_o_top(item, consulta) or (
-            _es_playlist_o_radio_artista_oficial(item, consulta)
-            and cat == "playlist"
-            and (bool(item.get("es_destacada")) or pid_sin_vl.startswith("RDCLAK"))
+        if (
+            item.get("fuente_artista") == "perfil_top_songs"
+            or (_es_playlist_presenting_o_top(item, consulta) and not _es_radio_item(item))
+            or (
+                _es_playlist_oficial_artista_no_radio(item, consulta)
+                and (bool(item.get("es_destacada")) or pid_sin_vl.startswith(("RDCLAK", "RDAMPL")))
+            )
         ):
             base = 0
-        elif _es_playlist_o_radio_artista_oficial(item, consulta):
+        elif _es_playlist_oficial_artista_no_radio(item, consulta):
             base = 1
-        elif es_pl_o_radio and not es_fan:
+        elif es_pl_o_radio and not _es_radio_item(item) and not es_fan:
             base = 2
         elif cat == "song" and vid and not es_fan:
             base = 3
-        elif vid or cat == "album" or bid.startswith("MPREb_"):
+        elif _es_radio_oficial_artista(item, consulta) or (es_pl_o_radio and _es_radio_item(item)):
             base = 4
         else:
             base = 5
@@ -1577,6 +1682,74 @@ def _puntaje_item_web_remix(item: Mapping[str, Any], tipo: str, consulta: str = 
         else:
             base = 4
     return base + penalizacion_fan
+
+
+def _extraer_artist_browse_id_web_remix(data: Mapping[str, Any], consulta: str) -> Optional[str]:
+    """Busca un channelId UC... del artista priorizando coincidencia exacta sobre parcial."""
+    if not isinstance(data, Mapping) or not (consulta or "").strip():
+        return None
+    cons_norm = _normalizar_texto_ytm(consulta)
+    if not cons_norm:
+        return None
+    estantes = _recolectar_estantes_web_remix(data)
+
+    def _candidato_de_nodo(nodo_item: Mapping[str, Any]) -> tuple[Optional[str], bool]:
+        titulo = ""
+        eps: list[Any] = [nodo_item.get("navigationEndpoint"), nodo_item.get("onTap")]
+        flex_cols = nodo_item.get("flexColumns")
+        if isinstance(flex_cols, list) and flex_cols and isinstance(flex_cols[0], Mapping):
+            text0 = flex_cols[0].get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {})
+            if isinstance(text0, Mapping):
+                titulo = _texto_runs_ytm(text0)
+                runs0 = text0.get("runs")
+                if isinstance(runs0, list) and runs0 and isinstance(runs0[0], Mapping):
+                    eps.append(runs0[0].get("navigationEndpoint"))
+        if not titulo and isinstance(nodo_item.get("title"), Mapping):
+            title_node = nodo_item["title"]
+            titulo = _texto_runs_ytm(title_node)
+            runs_t = title_node.get("runs")
+            if isinstance(runs_t, list) and runs_t and isinstance(runs_t[0], Mapping):
+                eps.append(runs_t[0].get("navigationEndpoint"))
+        if not titulo:
+            return None, False
+        es_exacta = _normalizar_texto_ytm(titulo) == cons_norm
+        if not es_exacta and not _coincide_playlist_oficial_artista({"title": titulo, "artist": ""}, consulta):
+            return None, False
+        for ep in eps:
+            cid = _extraer_channel_id_endpoint(ep)
+            if cid is not None:
+                return cid, es_exacta
+        return None, False
+
+    primer_parcial: Optional[str] = None
+    for clase, nodo in estantes:
+        if clase == "card":
+            header = nodo.get("header", {}).get("musicCardShelfHeaderBasicRenderer", {})
+            titulo_est = _texto_runs_ytm(header.get("title", {})) if isinstance(header, Mapping) else ""
+            if _clasificar_estante_ytm(titulo_est, es_card=True) in ("artist", "top"):
+                cid, es_exacta = _candidato_de_nodo(nodo)
+                if cid is not None:
+                    if es_exacta:
+                        return cid
+                    if primer_parcial is None:
+                        primer_parcial = cid
+        else:
+            titulo_est = _texto_runs_ytm(nodo.get("title", {}))
+            if _clasificar_estante_ytm(titulo_est, es_card=False) in ("artist", "top"):
+                items = nodo.get("contents")
+                if isinstance(items, list):
+                    for entry in items:
+                        if not isinstance(entry, Mapping):
+                            continue
+                        resp_item = entry.get("musicResponsiveListItemRenderer")
+                        if isinstance(resp_item, Mapping):
+                            cid, es_exacta = _candidato_de_nodo(resp_item)
+                            if cid is not None:
+                                if es_exacta:
+                                    return cid
+                                if primer_parcial is None:
+                                    primer_parcial = cid
+    return primer_parcial
 
 
 def _extraer_resultados_web_remix(
@@ -1669,9 +1842,17 @@ def _extraer_resultados_web_remix(
     salida: list[dict[str, Any]] = []
     for _, _, item in ordenados[:limite]:
         tipo_cont = _clasificar_tipo_contenido(item, tipo, item["url"])
+        cid_item = item.get("artist_browse_id")
+        cid_verif = bool(
+            cid_item
+            and str(item.get("categoria") or "") in ("artist", "top", "radio")
+            and _coincide_playlist_oficial_artista(item, consulta)
+        )
         salida.append({
             "video_id": item["video_id"],
             "playlist_id": item["playlist_id"],
+            "artist_browse_id": cid_item,
+            "artist_browse_id_verificado": cid_verif,
             "title": item["title"],
             "artist": item["artist"],
             "url": item["url"],
@@ -1679,7 +1860,290 @@ def _extraer_resultados_web_remix(
             "es_oficial": bool(item.get("es_oficial")),
             "tipo_contenido": tipo_cont,
         })
+    if (
+        tipo == "artista"
+        and salida
+        and not any(r.get("artist_browse_id") and r.get("artist_browse_id_verificado") for r in salida)
+    ):
+        cid_extra = _extraer_artist_browse_id_web_remix(data, consulta)
+        if cid_extra is not None:
+            salida[0]["artist_browse_id"] = cid_extra
+            salida[0]["artist_browse_id_verificado"] = True
     return salida
+
+
+def _obtener_playlist_top_songs_artista_ytm(
+    artist_browse_id: Optional[str],
+    *,
+    nombre_artista: str = "",
+    timeout_s: Optional[float] = None,
+    client_factory: Optional[Callable[..., Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Obtiene la playlist oficial de Canciones populares/Top songs desde el perfil UC... vía /browse."""
+    cid = str(artist_browse_id or "").strip()
+    if not cid or not _PATRON_CHANNEL_ID.fullmatch(cid):
+        return None
+
+    if client_factory is None:
+        if httpx is None:
+            return None
+        factory: Callable[..., Any] = httpx.Client
+    else:
+        factory = client_factory
+
+    timeout = float(timeout_s) if timeout_s is not None else min(obtener_timeout_aeri(), 5.0)
+    user_agent = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    headers_web_remix = {
+        "Origin": "https://music.youtube.com",
+        "Referer": "https://music.youtube.com/",
+        "Content-Type": "application/json",
+        "User-Agent": user_agent,
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    }
+    payload_browse: dict[str, Any] = {
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": _YTM_CLIENT_VERSION,
+                "hl": "es",
+                "gl": "CL",
+            }
+        },
+        "browseId": cid,
+    }
+
+    try:
+        data: Any = None
+        with factory(timeout=timeout, follow_redirects=False) as client:
+            if callable(getattr(client, "stream", None)):
+                with client.stream(
+                    "POST",
+                    _URL_YTM_BROWSE,
+                    headers=headers_web_remix,
+                    json=payload_browse,
+                ) as resp:
+                    if getattr(resp, "status_code", 200) >= 300:
+                        return None
+                    chunks = bytearray()
+                    for chunk in resp.iter_bytes():
+                        chunks.extend(chunk)
+                        if len(chunks) > _MAX_BYTES_RESPUESTA_YTM:
+                            return None
+                    raw = chunks.decode("utf-8", errors="replace")
+                    if raw.lstrip().startswith("{"):
+                        data = json.loads(raw)
+            else:
+                resp = client.post(
+                    _URL_YTM_BROWSE,
+                    headers=headers_web_remix,
+                    json=payload_browse,
+                )
+                if getattr(resp, "status_code", 200) >= 300:
+                    return None
+                raw_bytes = getattr(resp, "content", None)
+                raw_text = getattr(resp, "text", None)
+                if isinstance(raw_bytes, (bytes, bytearray)):
+                    if len(raw_bytes) > _MAX_BYTES_RESPUESTA_YTM:
+                        return None
+                    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                elif isinstance(raw_text, str):
+                    if len(raw_text.encode("utf-8", errors="replace")) > _MAX_BYTES_RESPUESTA_YTM:
+                        return None
+                    data = json.loads(raw_text)
+                else:
+                    data = resp.json()
+    except Exception:
+        return None
+
+    if not isinstance(data, Mapping):
+        return None
+
+    estantes_canciones: list[Mapping[str, Any]] = []
+    botones_header: list[tuple[str, Any]] = []
+
+    pila: list[tuple[Any, int]] = [(data, 0)]
+    nodos_vistos = 0
+    while pila and nodos_vistos < 5000:
+        actual, prof = pila.pop()
+        nodos_vistos += 1
+        if prof > 18:
+            continue
+        if isinstance(actual, Mapping):
+            shelf = actual.get("musicShelfRenderer")
+            if isinstance(shelf, Mapping):
+                tit_norm = _normalizar_texto_ytm(_texto_runs_ytm(shelf.get("title", {})))
+                if tit_norm in _TITULOS_ESTANTE_CANCIONES_ARTISTA:
+                    estantes_canciones.append(shelf)
+            for hdr_key in ("musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer"):
+                hdr = actual.get(hdr_key)
+                if not isinstance(hdr, Mapping):
+                    continue
+                for btn_key in ("playButton", "shuffleButton"):
+                    b_node = hdr.get(btn_key)
+                    if isinstance(b_node, Mapping):
+                        br = b_node.get("buttonRenderer")
+                        if isinstance(br, Mapping):
+                            botones_header.append((btn_key, br.get("navigationEndpoint") or br.get("command")))
+                        elif isinstance(b_node.get("musicPlayButtonRenderer"), Mapping):
+                            botones_header.append((btn_key, b_node["musicPlayButtonRenderer"].get("playNavigationEndpoint")))
+                hdr_btns = hdr.get("buttons")
+                if isinstance(hdr_btns, list):
+                    for btn in hdr_btns:
+                        if not isinstance(btn, Mapping):
+                            continue
+                        br = btn.get("buttonRenderer")
+                        if isinstance(br, Mapping):
+                            etq = _normalizar_texto_ytm(_texto_runs_ytm(br.get("text")))
+                            if any(k in etq for k in ("aleatorio", "shuffle", "reproducir", "play")):
+                                botones_header.append((etq, br.get("navigationEndpoint") or br.get("command")))
+            valores = list(actual.values())
+            for v in reversed(valores):
+                if isinstance(v, (Mapping, list)):
+                    pila.append((v, prof + 1))
+        elif isinstance(actual, list):
+            for elem in reversed(actual):
+                if isinstance(elem, (Mapping, list)):
+                    pila.append((elem, prof + 1))
+
+    def _primer_vid_estante(shelf_nodo: Mapping[str, Any]) -> Optional[str]:
+        contents = shelf_nodo.get("contents")
+        if not isinstance(contents, list):
+            return None
+        for entry in contents:
+            if not isinstance(entry, Mapping):
+                continue
+            ri = entry.get("musicResponsiveListItemRenderer")
+            if not isinstance(ri, Mapping):
+                continue
+            pl_data = ri.get("playlistItemData")
+            if isinstance(pl_data, Mapping):
+                cv = str(pl_data.get("videoId") or "").strip()
+                if cv and _PATRON_VIDEO_ID.fullmatch(cv):
+                    return cv
+            for ep in (
+                ri.get("navigationEndpoint"),
+                ri.get("onTap"),
+                (
+                    ri.get("overlay", {})
+                    .get("musicItemThumbnailOverlayRenderer", {})
+                    .get("content", {})
+                    .get("musicPlayButtonRenderer", {})
+                    .get("playNavigationEndpoint")
+                ),
+            ):
+                ev, _, _ = _extraer_ids_endpoint_ytm(ep)
+                if ev is not None:
+                    return ev
+        return None
+
+    pid_elegido: Optional[str] = None
+    vid_elegido: Optional[str] = None
+
+    # 1. Estante de canciones populares del artista (bottomEndpoint / title.runs)
+    for shelf_nodo in estantes_canciones:
+        eps_shelf: list[Any] = [shelf_nodo.get("bottomEndpoint")]
+        title_node = shelf_nodo.get("title")
+        if isinstance(title_node, Mapping):
+            runs_t = title_node.get("runs")
+            if isinstance(runs_t, list) and runs_t and isinstance(runs_t[0], Mapping):
+                eps_shelf.append(runs_t[0].get("navigationEndpoint"))
+        for ep in eps_shelf:
+            _, ep_pid, ep_bid = _extraer_ids_endpoint_ytm(ep)
+            cand_pid = _normalizar_playlist_id_reproducible(ep_pid or ep_bid)
+            if (
+                cand_pid is not None
+                and cand_pid.startswith(_PREFIJOS_TOP_SONGS_NO_RADIO)
+                and not cand_pid.startswith(("RDEM", "RDAMVM", "RDAT"))
+            ):
+                pid_elegido = cand_pid
+                vid_elegido = _primer_vid_estante(shelf_nodo)
+                break
+        if pid_elegido is not None:
+            break
+
+    # 2. Botón Aleatorio / Shuffle / Reproducir del header (no radio)
+    if pid_elegido is None:
+        for _, ep_btn in botones_header:
+            ev, ep_pid, _ = _extraer_ids_endpoint_ytm(ep_btn)
+            cand_pid = _normalizar_playlist_id_reproducible(ep_pid)
+            if (
+                cand_pid is not None
+                and cand_pid.startswith(_PREFIJOS_TOP_SONGS_NO_RADIO)
+                and not cand_pid.startswith(("RDEM", "RDAMVM", "RDAT"))
+            ):
+                pid_elegido = cand_pid
+                vid_elegido = ev
+                break
+        if pid_elegido is not None and vid_elegido is None and estantes_canciones:
+            vid_elegido = _primer_vid_estante(estantes_canciones[0])
+
+    # 3. Primer musicResponsiveListItemRenderer del estante con watchEndpoint.playlistId no radio
+    if pid_elegido is None:
+        for shelf_nodo in estantes_canciones:
+            contents = shelf_nodo.get("contents")
+            if not isinstance(contents, list):
+                continue
+            for entry in contents:
+                if not isinstance(entry, Mapping):
+                    continue
+                ri = entry.get("musicResponsiveListItemRenderer")
+                if not isinstance(ri, Mapping):
+                    continue
+                for ep in (
+                    ri.get("navigationEndpoint"),
+                    ri.get("onTap"),
+                    (
+                        ri.get("overlay", {})
+                        .get("musicItemThumbnailOverlayRenderer", {})
+                        .get("content", {})
+                        .get("musicPlayButtonRenderer", {})
+                        .get("playNavigationEndpoint")
+                    ),
+                ):
+                    ev, ep_pid, _ = _extraer_ids_endpoint_ytm(ep)
+                    cand_pid = _normalizar_playlist_id_reproducible(ep_pid)
+                    if (
+                        cand_pid is not None
+                        and cand_pid.startswith(_PREFIJOS_TOP_SONGS_NO_RADIO)
+                        and not cand_pid.startswith(("RDEM", "RDAMVM", "RDAT"))
+                    ):
+                        pid_elegido = cand_pid
+                        vid_elegido = ev or _primer_vid_estante(shelf_nodo)
+                        break
+                if pid_elegido is not None:
+                    break
+            if pid_elegido is not None:
+                break
+
+    if pid_elegido is None:
+        return None
+
+    url_cand = (
+        f"https://music.youtube.com/watch?v={vid_elegido}&list={pid_elegido}"
+        if vid_elegido is not None
+        else f"https://music.youtube.com/playlist?list={pid_elegido}"
+    )
+    try:
+        url_segura = validar_deeplink_youtube(url_cand)
+    except ValueError:
+        return None
+
+    nom = (nombre_artista or "").strip()[:80]
+    titulo_out = f"Canciones populares de {nom}" if nom else "Canciones populares"
+    return {
+        "video_id": vid_elegido,
+        "playlist_id": pid_elegido,
+        "title": titulo_out[:120],
+        "artist": nom,
+        "url": url_segura,
+        "categoria": "playlist",
+        "es_oficial": True,
+        "tipo_contenido": "playlist",
+        "fuente_artista": "perfil_top_songs",
+    }
 
 
 def _resolver_primer_video_playlist_ytm(
@@ -1739,9 +2203,8 @@ def _resolver_primer_video_playlist_ytm(
                     chunks = bytearray()
                     for chunk in resp.iter_bytes():
                         chunks.extend(chunk)
-                        if len(chunks) >= _MAX_BYTES_RESPUESTA_YTM:
-                            del chunks[_MAX_BYTES_RESPUESTA_YTM:]
-                            break
+                        if len(chunks) > _MAX_BYTES_RESPUESTA_YTM:
+                            return None
                     raw = chunks.decode("utf-8", errors="replace")
                     if raw.lstrip().startswith("{"):
                         data = json.loads(raw)
@@ -2013,6 +2476,7 @@ def reproducir_musica_aeri(
     timeout_s: Optional[float] = None,
     connect_fn: Optional[Callable[..., Any]] = None,
     client_factory: Optional[Callable[..., Any]] = None,
+    registrar_historial: bool = True,
     _subprocess: Any = subprocess,
 ) -> Resultado:
     """Reproduce o encola música en Aeri (ytm-rs) sin abrir navegador."""
@@ -2073,6 +2537,16 @@ def reproducir_musica_aeri(
                 )
                 res_pl = iniciar_aeri(url_pl_resuelta, _subprocess=_subprocess)
                 if res_pl.ok:
+                    if registrar_historial:
+                        try:
+                            _memoria_musica.registrar_reproduccion(
+                                titulo=titulo_pl,
+                                artista="",
+                                tipo="playlist",
+                                consulta=texto,
+                            )
+                        except Exception:
+                            pass
                     ev_pl: dict[str, Any] = {
                         "playlist_propia": True,
                         "playlist_id": pid,
@@ -2226,22 +2700,74 @@ def reproducir_musica_aeri(
             auto_play_ok = bool(video_id)
         tipo_contenido = _clasificar_tipo_contenido(elegido, "playlist", url_reproduccion)
     elif tipo_efectivo == "artista":
-        elegido_col = next(
-            (r for r in resultados if _es_playlist_o_radio_artista_oficial(r, texto_busqueda)),
-            None,
-        )
-        if elegido_col is None:
-            res_pres = buscar_musica_ytm(
-                f"Presenting {texto_busqueda}",
-                tipo="playlist",
-                limite=3,
+        pide_radio = _es_pedido_explicito_radio(texto)
+
+        def _buscar_presentando_o_presenting() -> Optional[dict[str, Any]]:
+            encontrado = next(
+                (r for r in resultados if _es_playlist_oficial_artista_no_radio(r, texto_busqueda)),
+                None,
+            )
+            if encontrado is not None:
+                return dict(encontrado)
+            for consulta_pres in (f"Presentando a {texto_busqueda}", f"Presenting {texto_busqueda}"):
+                res_pres = buscar_musica_ytm(
+                    consulta_pres,
+                    tipo="playlist",
+                    limite=3,
+                    timeout_s=timeout_s,
+                    client_factory=client_factory,
+                )
+                cand_pres = next(
+                    (r for r in res_pres if _es_playlist_oficial_artista_no_radio(r, texto_busqueda)),
+                    None,
+                )
+                if cand_pres is not None:
+                    return dict(cand_pres)
+            return None
+
+        def _buscar_top_songs_perfil() -> Optional[dict[str, Any]]:
+            cid_artista = next(
+                (
+                    str(r.get("artist_browse_id") or "").strip()
+                    for r in resultados
+                    if _PATRON_CHANNEL_ID.fullmatch(str(r.get("artist_browse_id") or "").strip())
+                    and (
+                        bool(r.get("artist_browse_id_verificado"))
+                        or (
+                            str(r.get("categoria") or "") in ("artist", "top", "radio")
+                            and _coincide_playlist_oficial_artista(r, texto_busqueda)
+                        )
+                    )
+                ),
+                None,
+            )
+            if not cid_artista:
+                return None
+            return _obtener_playlist_top_songs_artista_ytm(
+                cid_artista,
+                nombre_artista=texto_busqueda,
                 timeout_s=timeout_s,
                 client_factory=client_factory,
             )
-            elegido_col = next(
-                (r for r in res_pres if _es_playlist_o_radio_artista_oficial(r, texto_busqueda)),
-                None,
-            )
+
+        radio_artista = next(
+            (dict(r) for r in resultados if _es_radio_oficial_artista(r, texto_busqueda)),
+            None,
+        )
+
+        if pide_radio:
+            elegido_col = radio_artista
+            if elegido_col is None:
+                elegido_col = _buscar_top_songs_perfil()
+            if elegido_col is None:
+                elegido_col = _buscar_presentando_o_presenting()
+        else:
+            elegido_col = _buscar_top_songs_perfil()
+            if elegido_col is None:
+                elegido_col = _buscar_presentando_o_presenting()
+            if elegido_col is None:
+                elegido_col = radio_artista
+
         if elegido_col is not None:
             elegido = dict(elegido_col)
             titulo = elegido.get("title") or texto
@@ -2252,29 +2778,36 @@ def reproducir_musica_aeri(
             )
             tipo_contenido = _clasificar_tipo_contenido(elegido, tipo_efectivo, url_reproduccion)
             if tipo_contenido not in ("playlist", "radio"):
-                tipo_contenido = "playlist"
+                tipo_contenido = "radio" if _es_radio_item(elegido) else "playlist"
         else:
             elegido, video_id, titulo, url_reproduccion = _resolver_tema_oficial()
             tipo_contenido = "tema"
             auto_play_ok = bool(video_id)
     elif tipo_efectivo in ("genero", "animo"):
-        elegido_col = next(
-            (
-                r for r in resultados
-                if not _es_fan_lyrics(r)
-                and (
-                    str(r.get("categoria") or "") in ("playlist", "radio")
-                    or str(r.get("tipo_contenido") or "") in ("playlist", "radio")
-                    or (
-                        _normalizar_playlist_id_reproducible(r.get("playlist_id")) is not None
-                        and _vid_valido(r) is None
+        elegido_col: Optional[Mapping[str, Any]] = None
+        if _es_pedido_explicito_radio(texto):
+            elegido_col = next(
+                (r for r in resultados if _es_radio_item(r) and not _es_fan_lyrics(r)),
+                None,
+            )
+        if elegido_col is None:
+            elegido_col = next(
+                (
+                    r for r in resultados
+                    if not _es_fan_lyrics(r)
+                    and (
+                        str(r.get("categoria") or "") in ("playlist", "radio")
+                        or str(r.get("tipo_contenido") or "") in ("playlist", "radio")
+                        or (
+                            _normalizar_playlist_id_reproducible(r.get("playlist_id")) is not None
+                            and _vid_valido(r) is None
+                        )
+                        or "/playlist?list=" in str(r.get("url") or "")
+                        or "/browse/VL" in str(r.get("url") or "")
                     )
-                    or "/playlist?list=" in str(r.get("url") or "")
-                    or "/browse/VL" in str(r.get("url") or "")
-                )
-            ),
-            None,
-        )
+                ),
+                None,
+            )
         if elegido_col is not None:
             elegido = dict(elegido_col)
             titulo = elegido.get("title") or texto
@@ -2307,6 +2840,16 @@ def reproducir_musica_aeri(
     res_open = iniciar_aeri(url_reproduccion, _subprocess=_subprocess)
     if not res_open.ok:
         return res_open
+    if registrar_historial:
+        try:
+            _memoria_musica.registrar_reproduccion(
+                titulo=titulo,
+                artista=str(elegido.get("artist") or ""),
+                tipo=tipo_contenido if tipo_contenido in ("tema", "playlist", "radio") else "tema",
+                consulta=texto,
+            )
+        except Exception:
+            pass
     evidencia_out: dict[str, Any] = {
         "elegido": elegido,
         "resultados": resultados,
@@ -2314,6 +2857,8 @@ def reproducir_musica_aeri(
         "tipo_contenido": tipo_contenido,
         "intencion": tipo_efectivo,
     }
+    if elegido.get("fuente_artista"):
+        evidencia_out["fuente_artista"] = elegido["fuente_artista"]
     if tipo_contenido == "playlist":
         if auto_play_ok:
             mensaje_out = f"Reproduciendo la playlist '{titulo}' en Aeri."

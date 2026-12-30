@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from enum import Enum
 import inspect
 import math
 from typing import Any, Callable, Literal, Optional, Sequence, Union
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 try:
     from resultado import EstadoResultado, Resultado, normalizar_resultado
@@ -16,6 +17,7 @@ try:
     from services import audio as _audio_svc
     from services import contexto_escritorio as _ctx_escritorio_svc
     from services import escenas as _escenas_svc
+    from services import memoria_musica as _memoria_musica_svc
     from services import musica_aeri as _musica_aeri_svc
     from tools.permisos_f01 import (
         mensaje_confirmacion_voz,
@@ -29,6 +31,7 @@ except ModuleNotFoundError as error:
     from server.services import audio as _audio_svc
     from server.services import contexto_escritorio as _ctx_escritorio_svc
     from server.services import escenas as _escenas_svc
+    from server.services import memoria_musica as _memoria_musica_svc
     from server.services import musica_aeri as _musica_aeri_svc
     from server.tools.permisos_f01 import (
         mensaje_confirmacion_voz,
@@ -448,6 +451,26 @@ class ArgsDeshacerEscena(BaseModel):
     recibo_id: Optional[str] = None
 
 
+class ArgsObtenerPerfilMusical(BaseModel):
+    """Argumentos tipados para consultar el perfil musical vivo (solo lectura)."""
+
+    model_config = ConfigDict(extra="forbid")
+    limite_recientes: int = Field(default=10, ge=1, le=30)
+    limite_rescate: int = Field(default=8, ge=1, le=20)
+
+    @field_validator("limite_recientes", "limite_rescate", mode="before")
+    @classmethod
+    def _rechazar_bool_limites(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("El límite no puede ser booleano.")
+        return v
+
+
+async def _obtener_perfil_musical_async(**kwargs: Any) -> Resultado:
+    """Wrapper asíncrono para no bloquear el event loop durante lectura de caché/Last.fm."""
+    return await asyncio.to_thread(_memoria_musica_svc.obtener_perfil_musical, **kwargs)
+
+
 def registrar_tools_u54(catalogo: CatalogoTools) -> CatalogoTools:
     """Registra en CatalogoTools las herramientas tipadas de Aeri y Escenas (U-5.4)."""
     catalogo.registrar(
@@ -508,6 +531,33 @@ def registrar_tools_u54(catalogo: CatalogoTools) -> CatalogoTools:
             nivel_permiso=NivelPermiso.REVERSIBLE,
             ejecutor=_musica_aeri_svc.ejecutar_comando_aeri,
             modelo_args=ArgsControlAeri,
+        )
+    )
+    catalogo.registrar(
+        EspecificacionTool(
+            nombre="obtener_perfil_musical",
+            descripcion=(
+                "Solo lectura. Úsala ante peticiones musicales abiertas ('pon música para estudiar', "
+                "'pon la canción que tú quieras', 'sorpréndeme con música'): "
+                "devuelve pulso reciente, artistas/temas de rescate histórico y últimos reproducidos "
+                "para evitar repetir, permitiendo elegir una opción viva y explicar brevemente por qué."
+            ),
+            parametros_schema={
+                "type": "object",
+                "properties": {
+                    "limite_recientes": {
+                        "type": "integer",
+                        "description": "Cantidad máxima de temas recientes para evitar repetir (1 a 30).",
+                    },
+                    "limite_rescate": {
+                        "type": "integer",
+                        "description": "Cantidad máxima de artistas o temas de rescate histórico (1 a 20).",
+                    },
+                },
+            },
+            nivel_permiso=NivelPermiso.LECTURA,
+            ejecutor=_obtener_perfil_musical_async,
+            modelo_args=ArgsObtenerPerfilMusical,
         )
     )
     catalogo.registrar(

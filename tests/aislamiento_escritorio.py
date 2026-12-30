@@ -30,6 +30,14 @@ _hijos = set()
 _infracciones = []
 _directorio = tempfile.TemporaryDirectory(prefix="madeline-escritorio-test-")
 os.environ["XDG_RUNTIME_DIR"] = _directorio.name
+os.environ.setdefault(
+    "MADELINE_HISTORIAL_MUSICA_PATH",
+    os.path.join(_directorio.name, "historial_musica.json"),
+)
+os.environ.setdefault(
+    "MADELINE_CACHE_LASTFM_PATH",
+    os.path.join(_directorio.name, "cache_lastfm.json"),
+)
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["GROQ_API_KEY"] = "test"
 for variable in ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY",
