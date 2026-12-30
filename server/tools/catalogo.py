@@ -453,15 +453,18 @@ def registrar_tools_u54(catalogo: CatalogoTools) -> CatalogoTools:
     catalogo.registrar(
         EspecificacionTool(
             nombre="reproducir_musica_aeri",
-            descripcion="Busca y reproduce o encola música (canción, artista, género, ánimo o playlist) en Aeri (ytm-rs) sin abrir navegador.",
+            descripcion="Busca y reproduce o encola música en Aeri (ytm-rs) sin abrir navegador: tema puntual (cancion), artista en general (prioriza playlist oficial 'Presenting <Artista>', Top songs o radio del artista), género o ánimo (prioriza playlist/radio oficial) o playlist explícita.",
             parametros_schema={
                 "type": "object",
                 "properties": {
-                    "consulta": {"type": "string", "description": "Canción, artista, género, ánimo o nombre de playlist."},
+                    "consulta": {
+                        "type": "string",
+                        "description": "Título puntual de canción, nombre del artista, género/ánimo (ej. 'rock', 'lofi', 'para estudiar') o nombre de playlist.",
+                    },
                     "tipo": {
                         "type": "string",
                         "enum": ["cancion", "artista", "genero", "animo", "playlist"],
-                        "description": "Tipo de búsqueda musical.",
+                        "description": "Intención musical: 'cancion' para un tema puntual, 'artista' para un artista en general (prioriza playlist oficial 'Presenting <Artista>' / Top songs / radio del artista), 'genero' o 'animo' para priorizar playlist o radio oficial del género/mood, y 'playlist' para una lista explícita.",
                     },
                     "encolar": {"type": "boolean", "description": "Si True, agrega a la cola en lugar de reemplazar."},
                     "siguiente": {"type": "boolean", "description": "Si True, encola como siguiente tema."},

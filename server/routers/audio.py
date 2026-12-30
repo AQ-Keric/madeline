@@ -58,8 +58,10 @@ async def comando_audio_endpoint(
             detail="El origen debe ser 'pc' o 'telefono'."
         )
 
+    epoch_turno = None
     if origen == "pc":
         server.interrumpir_voz_pc()
+        epoch_turno = _tts.obtener_epoch_interrupcion()
 
     try:
         contenido = await audio.read()
@@ -72,7 +74,8 @@ async def comando_audio_endpoint(
             prompt=server.PISTA_VOCABULARIO,
         )
     except STTRateLimitError:
-        return await server.responder_sin_cuota(origen)
+        with _tts.contexto_epoch_voz_pc(epoch_turno):
+            return await server.responder_sin_cuota(origen)
     except STTValidationError as e:
         print(f"[ERROR WHISPER] Validación de audio fallida: {e}")
         raise HTTPException(status_code=400, detail=f"Audio inválido: {e.mensaje}")
@@ -127,7 +130,8 @@ async def comando_audio_endpoint(
 
     print(f"[🎙️ Voz detectada - {origen}]: {mensaje_usuario}")
     request_data = server.ChatRequest(message=mensaje_usuario)
-    resultado = await server.procesar_mensaje(request_data, origen=origen)
+    with _tts.contexto_epoch_voz_pc(epoch_turno):
+        resultado = await server.procesar_mensaje(request_data, origen=origen)
     resultado.transcripcion = mensaje_usuario
     return resultado
 
@@ -159,7 +163,13 @@ async def recibir_texto(
             detail="El texto no puede estar vacío."
         )
 
+    epoch_turno = None
+    if origen == "pc":
+        server.interrumpir_voz_pc()
+        epoch_turno = _tts.obtener_epoch_interrupcion()
+
     print(f"[⌨️ Texto - {origen}]: {comando.texto}")
     request_data = server.ChatRequest(message=comando.texto)
-    resultado = await server.procesar_mensaje(request_data, origen=origen)
+    with _tts.contexto_epoch_voz_pc(epoch_turno):
+        resultado = await server.procesar_mensaje(request_data, origen=origen)
     return resultado

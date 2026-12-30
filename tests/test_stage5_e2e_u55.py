@@ -246,30 +246,133 @@ class TestStage5E2EU55(unittest.TestCase):
             "title": "Canción Oficial",
             "artist": "Artista",
         }
+        # En tipo="cancion", video_id sigue priorizando sobre playlist y álbum
         self.assertLess(
-            musica_aeri._puntaje_item_web_remix(item_song_con_vid, "genero"),
-            musica_aeri._puntaje_item_web_remix(item_video_con_vid, "genero"),
+            musica_aeri._puntaje_item_web_remix(item_song_con_vid, "cancion"),
+            musica_aeri._puntaje_item_web_remix(item_video_con_vid, "cancion"),
         )
         self.assertLess(
-            musica_aeri._puntaje_item_web_remix(item_video_con_vid, "genero"),
+            musica_aeri._puntaje_item_web_remix(item_video_con_vid, "cancion"),
+            musica_aeri._puntaje_item_web_remix(item_pl_sin_vid, "cancion"),
+        )
+        self.assertLess(
+            musica_aeri._puntaje_item_web_remix(item_video_con_vid, "cancion"),
+            musica_aeri._puntaje_item_web_remix(item_album_sin_vid, "cancion"),
+        )
+
+        # En tipo="genero", la playlist prioriza sobre tema suelto y álbum
+        item_pl_oficial = {
+            **item_pl_sin_vid,
+            "es_oficial": True,
+            "playlist_id": "RDCLAK5uy_REGUETON",
+        }
+        self.assertLess(
+            musica_aeri._puntaje_item_web_remix(item_pl_oficial, "genero"),
             musica_aeri._puntaje_item_web_remix(item_pl_sin_vid, "genero"),
         )
         self.assertLess(
-            musica_aeri._puntaje_item_web_remix(item_video_con_vid, "genero"),
+            musica_aeri._puntaje_item_web_remix(item_pl_sin_vid, "genero"),
+            musica_aeri._puntaje_item_web_remix(item_song_con_vid, "genero"),
+        )
+        self.assertLess(
+            musica_aeri._puntaje_item_web_remix(item_pl_sin_vid, "genero"),
             musica_aeri._puntaje_item_web_remix(item_album_sin_vid, "genero"),
         )
 
-        extraidos = musica_aeri._extraer_resultados_web_remix(
+        extraidos_cancion = musica_aeri._extraer_resultados_web_remix(
+            _payload_web_remix_con_playlist_y_cancion(), 5, tipo="cancion"
+        )
+        self.assertEqual(extraidos_cancion[0]["video_id"], "VID_REG_123")
+        self.assertTrue(extraidos_cancion[0]["url"].startswith("https://music.youtube.com/watch?v=VID_REG_123"))
+
+        extraidos_genero = musica_aeri._extraer_resultados_web_remix(
             _payload_web_remix_con_playlist_y_cancion(), 5, tipo="genero"
         )
-        self.assertEqual(extraidos[0]["video_id"], "VID_REG_123")
-        self.assertTrue(extraidos[0]["url"].startswith("https://music.youtube.com/watch?v=VID_REG_123"))
+        self.assertEqual(extraidos_genero[0]["playlist_id"], "PL_REGUETON_001")
+        self.assertEqual(extraidos_genero[0]["tipo_contenido"], "playlist")
 
     def test_aeri_reproducir_genero_evita_playlist_pausada_y_hace_fallback_unico(self):
+        # (a) tipo="genero" con playlist sin video_id resuelto vía /next:
+        #     abre la playlist y avisa explícitamente con auto_play_confirmado=False
+        llamadas_genero: list[dict[str, Any]] = []
+        urls_genero: list[str] = []
+
+        def _fake_buscar_genero(consulta: str, *, tipo: str = "cancion", limite: int = 5, **kwargs: Any):
+            llamadas_genero.append({"consulta": consulta, "tipo": tipo, "limite": limite})
+            return [
+                {
+                    "video_id": None,
+                    "playlist_id": "PL1234567890",
+                    "title": "Playlist Reguetón",
+                    "artist": "YTM",
+                    "url": "https://music.youtube.com/playlist?list=PL1234567890",
+                    "categoria": "playlist",
+                    "tipo_contenido": "playlist",
+                }
+            ]
+
+        with (
+            mock.patch.object(musica_aeri, "buscar_musica_ytm", side_effect=_fake_buscar_genero),
+            mock.patch.object(musica_aeri, "_resolver_primer_video_playlist_ytm", return_value=None),
+            mock.patch.object(
+                musica_aeri,
+                "iniciar_aeri",
+                side_effect=lambda u, **kw: urls_genero.append(u) or Resultado(ok=True, mensaje="Aeri iniciado.", estado=EstadoResultado.SUCCESS),
+            ),
+        ):
+            res_gen_pl = musica_aeri.reproducir_musica_aeri("reguetón", tipo="genero")
+
+        self.assertTrue(res_gen_pl.ok)
+        self.assertEqual(len(llamadas_genero), 1)
+        self.assertEqual(urls_genero, ["https://music.youtube.com/playlist?list=PL1234567890"])
+        self.assertEqual(res_gen_pl.evidencia.get("tipo_contenido"), "playlist")
+        self.assertIs(res_gen_pl.evidencia.get("auto_play_confirmado"), False)
+        self.assertNotIn("Reproduciendo", res_gen_pl.mensaje)
+        self.assertIn("Abrí la playlist", res_gen_pl.mensaje)
+        self.assertIn("Playlist Reguetón", res_gen_pl.mensaje)
+
+        # (b) tipo="genero" sin ninguna playlist/radio cae a tema oficial (no fan/lyrics)
+        urls_oficial: list[str] = []
+        with (
+            mock.patch.object(
+                musica_aeri,
+                "buscar_musica_ytm",
+                return_value=[
+                    {
+                        "video_id": "FAN_LYR_01",
+                        "playlist_id": None,
+                        "title": "Tema (Lyrics)",
+                        "artist": "Fan",
+                        "url": "https://music.youtube.com/watch?v=FAN_LYR_01",
+                        "categoria": "video",
+                    },
+                    {
+                        "video_id": "OFF_OK_02",
+                        "playlist_id": None,
+                        "title": "Tema Oficial",
+                        "artist": "Artista",
+                        "url": "https://music.youtube.com/watch?v=OFF_OK_02",
+                        "categoria": "song",
+                    },
+                ],
+            ),
+            mock.patch.object(
+                musica_aeri,
+                "iniciar_aeri",
+                side_effect=lambda u, **kw: urls_oficial.append(u) or Resultado(ok=True, mensaje="ok", estado=EstadoResultado.SUCCESS),
+            ),
+        ):
+            res_off = musica_aeri.reproducir_musica_aeri("tema oficial", tipo="genero")
+        self.assertTrue(res_off.ok)
+        self.assertEqual(urls_oficial, ["https://music.youtube.com/watch?v=OFF_OK_02"])
+        self.assertEqual(res_off.evidencia.get("tipo_contenido"), "tema")
+        self.assertIn("el tema", res_off.mensaje)
+
+        # (c) tipo="cancion" hace fallback único sin mezclar PL1234567890 de resultados[0]
         llamadas_buscar: list[dict[str, Any]] = []
         urls_abiertas: list[str] = []
 
-        def _fake_buscar(consulta: str, *, tipo: str = "cancion", limite: int = 5, **kwargs: Any):
+        def _fake_buscar_cancion(consulta: str, *, tipo: str = "cancion", limite: int = 5, **kwargs: Any):
             llamadas_buscar.append({"consulta": consulta, "tipo": tipo, "limite": limite})
             if len(llamadas_buscar) == 1:
                 return [
@@ -291,21 +394,20 @@ class TestStage5E2EU55(unittest.TestCase):
                 }
             ]
 
-        def _fake_iniciar(url: str, **kwargs: Any):
-            urls_abiertas.append(url)
-            return Resultado(ok=True, mensaje="Aeri iniciado.", estado=EstadoResultado.SUCCESS)
-
         with (
-            mock.patch.object(musica_aeri, "buscar_musica_ytm", side_effect=_fake_buscar),
-            mock.patch.object(musica_aeri, "iniciar_aeri", side_effect=_fake_iniciar),
+            mock.patch.object(musica_aeri, "buscar_musica_ytm", side_effect=_fake_buscar_cancion),
+            mock.patch.object(
+                musica_aeri,
+                "iniciar_aeri",
+                side_effect=lambda u, **kw: urls_abiertas.append(u) or Resultado(ok=True, mensaje="Aeri iniciado.", estado=EstadoResultado.SUCCESS),
+            ),
         ):
-            res = musica_aeri.reproducir_musica_aeri("reguetón", tipo="genero")
+            res = musica_aeri.reproducir_musica_aeri("Éxito Reguetón", tipo="cancion")
 
         self.assertTrue(res.ok)
         self.assertEqual(len(llamadas_buscar), 2)
         self.assertEqual(llamadas_buscar[1]["tipo"], "cancion")
         self.assertEqual(llamadas_buscar[1]["limite"], 3)
-        # NO debe mezclar PL1234567890 de resultados[0] en un video_id del fallback
         self.assertEqual(
             urls_abiertas,
             ["https://music.youtube.com/watch?v=REG_AUTO_01"],
@@ -315,42 +417,10 @@ class TestStage5E2EU55(unittest.TestCase):
             "https://music.youtube.com/watch?v=REG_AUTO_01",
         )
         self.assertEqual(res.evidencia["elegido"]["video_id"], "REG_AUTO_01")
+        self.assertEqual(res.evidencia.get("tipo_contenido"), "tema")
         self.assertIn("Éxito Reguetón", res.mensaje)
 
-        # (b) Prefiere video oficial sobre fan/lyrics si ambos tienen video_id
-        urls_oficial: list[str] = []
-        with (
-            mock.patch.object(
-                musica_aeri,
-                "buscar_musica_ytm",
-                return_value=[
-                    {
-                        "video_id": "FAN_LYR_01",
-                        "playlist_id": None,
-                        "title": "Tema (Lyrics)",
-                        "artist": "Fan",
-                        "url": "https://music.youtube.com/watch?v=FAN_LYR_01",
-                    },
-                    {
-                        "video_id": "OFF_OK_02",
-                        "playlist_id": None,
-                        "title": "Tema Oficial",
-                        "artist": "Artista",
-                        "url": "https://music.youtube.com/watch?v=OFF_OK_02",
-                    },
-                ],
-            ),
-            mock.patch.object(
-                musica_aeri,
-                "iniciar_aeri",
-                side_effect=lambda u, **kw: urls_oficial.append(u) or Resultado(ok=True, mensaje="ok", estado=EstadoResultado.SUCCESS),
-            ),
-        ):
-            res_off = musica_aeri.reproducir_musica_aeri("tema oficial", tipo="genero")
-        self.assertTrue(res_off.ok)
-        self.assertEqual(urls_oficial, ["https://music.youtube.com/watch?v=OFF_OK_02"])
-
-        # (c) encolar=True sin video_id -> FAILURE sin llamar iniciar_aeri ni abrir socket
+        # (d) encolar=True sin video_id -> FAILURE sin llamar iniciar_aeri ni abrir socket
         with (
             mock.patch.object(musica_aeri, "_buscar_playlist_propia", return_value=None),
             mock.patch.object(
@@ -373,7 +443,7 @@ class TestStage5E2EU55(unittest.TestCase):
         self.assertEqual(res_enq_fail.estado, EstadoResultado.FAILURE)
         mock_ini.assert_not_called()
 
-        # (d) Fallback vacío -> abre playlist pero avisa sin falso "Reproduciendo"
+        # (e) tipo="cancion" con fallback vacío -> abre playlist avisando sin falso "Reproduciendo"
         with (
             mock.patch.object(
                 musica_aeri,
@@ -397,10 +467,10 @@ class TestStage5E2EU55(unittest.TestCase):
                 return_value=Resultado(ok=True, mensaje="ok", estado=EstadoResultado.SUCCESS),
             ),
         ):
-            res_pl_only = musica_aeri.reproducir_musica_aeri("reguetón", tipo="genero")
+            res_pl_only = musica_aeri.reproducir_musica_aeri("mi tema sin video", tipo="cancion")
         self.assertTrue(res_pl_only.ok)
         self.assertNotIn("Reproduciendo", res_pl_only.mensaje)
-        self.assertIn("Abrí la lista", res_pl_only.mensaje)
+        self.assertIn("Abrí la playlist", res_pl_only.mensaje)
         self.assertIs(res_pl_only.evidencia.get("auto_play_confirmado"), False)
 
     # ------------------------------------------------------------

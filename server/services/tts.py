@@ -15,6 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+from collections import deque
+from contextlib import contextmanager
+import contextvars
+from dataclasses import dataclass
 import os
 import re
 import shutil
@@ -23,6 +27,7 @@ import threading
 import time
 import uuid
 from typing import Callable, Optional
+import weakref
 
 import edge_tts
 
@@ -58,7 +63,160 @@ _SHUTDOWN_INICIADO: bool = False
 
 _SESIONES_ACTIVAS: set[asyncio.Task] = set()
 _TAREAS_TERMINACION: dict[subprocess.Popen, asyncio.Task] = {}
-_LOCKS_TRANSICION: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+_LOCKS_TRANSICION: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+_EPOCH_TURNO_PC_CTX: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "_EPOCH_TURNO_PC_CTX", default=None
+)
+
+
+def obtener_epoch_interrupcion() -> int:
+    """Devuelve el epoch de interrupción actual de voz PC bajo _MUTEX_ESTADO."""
+    with _MUTEX_ESTADO:
+        return _EPOCH_INTERRUPCION
+
+
+@contextmanager
+def contexto_epoch_voz_pc(epoch: Optional[int]):
+    """Asocia un epoch de interrupción al turno HTTP PC actual sin cambiar firmas públicas."""
+    token = _EPOCH_TURNO_PC_CTX.set(epoch)
+    try:
+        yield
+    finally:
+        _EPOCH_TURNO_PC_CTX.reset(token)
+
+
+@dataclass
+class _EntradaColaTTS:
+    """Entrada FIFO cancelable para la cola local de voz del PC."""
+
+    epoch: int
+    evento: asyncio.Event
+    loop: asyncio.AbstractEventLoop
+    cancelada: bool = False
+    en_curso: bool = False
+    texto: str = ""
+
+
+_COLA_VOZ_PC: deque[_EntradaColaTTS] = deque()
+_TAREAS_SINTESIS_ACTIVAS: dict[asyncio.Task, tuple[int, asyncio.AbstractEventLoop]] = {}
+
+
+def _despertar_entrada_cola(entrada: _EntradaColaTTS) -> None:
+    """Despierta una entrada de cola de forma segura entre hilos (invocar fuera de _MUTEX_ESTADO)."""
+    loop_e = entrada.loop
+    if loop_e.is_closed():
+        return
+    try:
+        loop_actual = asyncio.get_running_loop()
+    except RuntimeError:
+        loop_actual = None
+    try:
+        if loop_actual is loop_e:
+            entrada.evento.set()
+        else:
+            loop_e.call_soon_threadsafe(entrada.evento.set)
+    except RuntimeError:
+        pass
+
+
+def _cancelar_tarea_segura(tarea: asyncio.Task, loop_t: asyncio.AbstractEventLoop) -> None:
+    """Cancela una tarea asyncio de forma segura entre hilos (invocar fuera de _MUTEX_ESTADO)."""
+    if tarea.done() or loop_t.is_closed():
+        return
+    try:
+        loop_actual = asyncio.get_running_loop()
+    except RuntimeError:
+        loop_actual = None
+    try:
+        if loop_actual is loop_t:
+            tarea.cancel()
+        else:
+            loop_t.call_soon_threadsafe(tarea.cancel)
+    except RuntimeError:
+        pass
+
+
+def cantidad_pendientes_cola_tts() -> int:
+    """Retorna cuántas locuciones esperan turno en la cola de voz PC (no en curso ni canceladas)."""
+    with _MUTEX_ESTADO:
+        return sum(1 for e in _COLA_VOZ_PC if not e.en_curso and not e.cancelada)
+
+
+def hay_voz_pc_activa() -> bool:
+    """Retorna True si hay reproducción mpv viva, locución en curso o síntesis activa en curso."""
+    with _MUTEX_ESTADO:
+        proc_vivo = _PROCESO_VOZ_PC is not None and _PROCESO_VOZ_PC.poll() is None
+        en_curso = any(e.en_curso for e in _COLA_VOZ_PC)
+        sintesis = bool(_TAREAS_SINTESIS_ACTIVAS)
+        return proc_vivo or en_curso or sintesis
+
+
+def _vaciar_cola_bajo_mutex(*, incluir_en_curso: bool) -> list[_EntradaColaTTS]:
+    """Retira entradas de _COLA_VOZ_PC (requiere sostener _MUTEX_ESTADO) y las marca canceladas."""
+    if incluir_en_curso:
+        descartadas = list(_COLA_VOZ_PC)
+        _COLA_VOZ_PC.clear()
+        for entrada in descartadas:
+            entrada.cancelada = True
+        return descartadas
+
+    conservadas: deque[_EntradaColaTTS] = deque()
+    descartadas = []
+    for entrada in _COLA_VOZ_PC:
+        if entrada.en_curso and not entrada.cancelada:
+            conservadas.append(entrada)
+        else:
+            entrada.cancelada = True
+            descartadas.append(entrada)
+    _COLA_VOZ_PC.clear()
+    _COLA_VOZ_PC.extend(conservadas)
+    return descartadas
+
+
+def descartar_cola_voz_pc() -> int:
+    """
+    Retira únicamente las locuciones pendientes en espera (not en_curso) de
+    _COLA_VOZ_PC marcándolas como canceladas y despertándolas fuera de
+    _MUTEX_ESTADO. Conserva la locución activa en curso y no modifica
+    _EPOCH_INTERRUPCION. Retorna el número de pendientes descartadas.
+    """
+    with _MUTEX_ESTADO:
+        descartadas = _vaciar_cola_bajo_mutex(incluir_en_curso=False)
+    for entrada in descartadas:
+        _despertar_entrada_cola(entrada)
+    return len(descartadas)
+
+
+async def _terminar_y_esperar_subproceso_sintesis(
+    proceso: Optional[object],
+    timeout_term: float = 0.15,
+    timeout_kill: float = 0.25,
+) -> None:
+    """Termina un subproceso de síntesis con SIGTERM -> wait -> SIGKILL -> wait si sigue vivo."""
+    if proceso is None or getattr(proceso, "returncode", None) is not None:
+        return
+    try:
+        proceso.terminate()  # type: ignore[attr-defined]
+    except (ProcessLookupError, OSError):
+        return
+
+    wait_fn = getattr(proceso, "wait", None)
+    if callable(wait_fn):
+        try:
+            await asyncio.wait_for(wait_fn(), timeout=timeout_term)
+        except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError, Exception):
+            pass
+
+    if getattr(proceso, "returncode", None) is None:
+        try:
+            proceso.kill()  # type: ignore[attr-defined]
+        except (ProcessLookupError, OSError):
+            return
+        if callable(wait_fn):
+            try:
+                await asyncio.wait_for(wait_fn(), timeout=timeout_kill)
+            except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError, Exception):
+                pass
 
 
 def _obtener_lock_transicion() -> asyncio.Lock:
@@ -211,6 +369,7 @@ async def _ejecutar_escalamiento_proceso(
 
     muerto = proceso.poll() is not None
 
+    ruta_a_borrar: Optional[str] = None
     with _MUTEX_ESTADO:
         global _PROCESO_VOZ_PC, _RUTA_VOZ_ACTUAL
         if muerto:
@@ -221,10 +380,10 @@ async def _ejecutar_escalamiento_proceso(
             else:
                 ruta_a_borrar = ruta_archivo
 
-            _eliminar_archivo_seguro(ruta_a_borrar)
-            return True
-        else:
-            return False
+    if muerto:
+        _eliminar_archivo_seguro(ruta_a_borrar)
+        return True
+    return False
 
 
 async def _esperar_o_matar_proceso_coordinado(
@@ -286,15 +445,28 @@ def _actualizar_avatar_seguro(
 def interrumpir_voz_pc(callback_avatar: Optional[Callable[[str], None]] = None) -> None:
     """
     Corta inmediatamente cualquier reproducción de voz de Madeline en el PC.
-    Invalida el epoch y el token visual, y envía SIGTERM al proceso activo.
+    Invalida el epoch y el token visual, envía SIGTERM al proceso activo,
+    descarta la cola pendiente y cancela las síntesis previas en curso.
     """
     with _MUTEX_ESTADO:
         global _EPOCH_INTERRUPCION, _TOKEN_ACTUAL
         _EPOCH_INTERRUPCION += 1
+        nuevo_epoch = _EPOCH_INTERRUPCION
         _TOKEN_ACTUAL = None
         proceso = _PROCESO_VOZ_PC
         if proceso is not None:
             _enviar_sigterm_atomico(proceso)
+        descartadas = _vaciar_cola_bajo_mutex(incluir_en_curso=True)
+        sintesis_a_cancelar = [
+            (tarea, loop_t)
+            for tarea, (ep, loop_t) in _TAREAS_SINTESIS_ACTIVAS.items()
+            if ep < nuevo_epoch
+        ]
+
+    for entrada in descartadas:
+        _despertar_entrada_cola(entrada)
+    for tarea, loop_t in sintesis_a_cancelar:
+        _cancelar_tarea_segura(tarea, loop_t)
 
     if callback_avatar is not None:
         try:
@@ -307,15 +479,16 @@ async def cerrar_servicio_tts(timeout_drain: float = 1.0) -> bool:
     """
     Barrera de parada ordenada (shutdown).
     1. Marca _SHUTDOWN_INICIADO = True bajo _MUTEX_ESTADO para rechazar nuevas admisiones.
-    2. Envía interrupción / SIGTERM al proceso actual.
-    3. Drena sesiones activas (_SESIONES_ACTIVAS) y tareas de terminación (_TAREAS_TERMINACION).
+    2. Invoca interrumpir_voz_pc() fuera del mutex para cortar reproducción, síntesis y cola.
+    3. Drena sesiones activas (_SESIONES_ACTIVAS), tareas de terminación (_TAREAS_TERMINACION),
+       síntesis activas (_TAREAS_SINTESIS_ACTIVAS) y cola pendiente (_COLA_VOZ_PC).
     4. Confirma que no queden procesos huérfanos ni tareas pendientes.
     Retorna True sii todo el estado fue drenado y los procesos confirmados muertos.
     """
     with _MUTEX_ESTADO:
-        global _SHUTDOWN_INICIADO
+        global _SHUTDOWN_INICIADO, _PROCESO_VOZ_PC, _RUTA_VOZ_ACTUAL
         _SHUTDOWN_INICIADO = True
-        interrumpir_voz_pc()
+    interrumpir_voz_pc()
 
     fin = time.monotonic() + timeout_drain
 
@@ -325,36 +498,87 @@ async def cerrar_servicio_tts(timeout_drain: float = 1.0) -> bool:
         with _MUTEX_ESTADO:
             sesiones = [t for t in _SESIONES_ACTIVAS if not t.done()]
             terminaciones = [t for t in _TAREAS_TERMINACION.values() if not t.done()]
+            sintesis = [t for t in _TAREAS_SINTESIS_ACTIVAS if not t.done()]
+            cola_viva = bool(_COLA_VOZ_PC)
             proc = _PROCESO_VOZ_PC
             proc_vivo = proc is not None and proc.poll() is None
-            if not sesiones and not terminaciones and not proc_vivo:
+            if not sesiones and not terminaciones and not sintesis and not cola_viva and not proc_vivo:
                 break
         await asyncio.sleep(0.02)
 
-    # Cancelación de sesiones que sigan activas
+    # Cancelación de sesiones, síntesis y entradas de cola que sigan activas
     with _MUTEX_ESTADO:
-        sesiones_restantes = [t for t in _SESIONES_ACTIVAS if not t.done()]
-        for s in sesiones_restantes:
-            s.cancel()
+        sesiones_restantes = [
+            (s, s.get_loop()) for s in _SESIONES_ACTIVAS if not s.done()
+        ]
+        sintesis_restantes = [
+            (tarea, loop_t)
+            for tarea, (_, loop_t) in _TAREAS_SINTESIS_ACTIVAS.items()
+            if not tarea.done()
+        ]
+        cola_restante = _vaciar_cola_bajo_mutex(incluir_en_curso=True)
+        proc_vivo_esc = (
+            _PROCESO_VOZ_PC
+            if _PROCESO_VOZ_PC is not None and _PROCESO_VOZ_PC.poll() is None
+            else None
+        )
+
+    if proc_vivo_esc is not None:
+        _enviar_sigkill_atomico(proc_vivo_esc)
+    for entrada in cola_restante:
+        _despertar_entrada_cola(entrada)
+    for s, loop_s in sesiones_restantes:
+        _cancelar_tarea_segura(s, loop_s)
+    for tarea, loop_t in sintesis_restantes:
+        _cancelar_tarea_segura(tarea, loop_t)
 
     # Espera final
     while time.monotonic() < fin:
+        ruta_limpiar: Optional[str] = None
         with _MUTEX_ESTADO:
             sesiones = [t for t in _SESIONES_ACTIVAS if not t.done()]
             terminaciones = [t for t in _TAREAS_TERMINACION.values() if not t.done()]
+            sintesis = [t for t in _TAREAS_SINTESIS_ACTIVAS if not t.done()]
+            cola_viva = bool(_COLA_VOZ_PC)
             proc = _PROCESO_VOZ_PC
-            proc_vivo = proc is not None and proc.poll() is None
-            if not sesiones and not terminaciones and not proc_vivo:
-                break
+            if proc is not None and proc.poll() is not None:
+                _PROCESO_VOZ_PC = None
+                ruta_limpiar = _RUTA_VOZ_ACTUAL
+                _RUTA_VOZ_ACTUAL = None
+                proc_vivo = False
+            else:
+                proc_vivo = proc is not None and proc.poll() is None
+        if ruta_limpiar:
+            _eliminar_archivo_seguro(ruta_limpiar)
+        if not sesiones and not terminaciones and not sintesis and not cola_viva and not proc_vivo:
+            break
         await asyncio.sleep(0.02)
 
+    ruta_limpiar_final: Optional[str] = None
     with _MUTEX_ESTADO:
         sesiones_vivas = [t for t in _SESIONES_ACTIVAS if not t.done()]
         terminaciones_vivas = [t for t in _TAREAS_TERMINACION.values() if not t.done()]
+        sintesis_vivas = [t for t in _TAREAS_SINTESIS_ACTIVAS if not t.done()]
+        cola_viva = bool(_COLA_VOZ_PC)
         proc = _PROCESO_VOZ_PC
-        proc_muerto = proc is None or proc.poll() is not None
+        if proc is not None and proc.poll() is not None:
+            _PROCESO_VOZ_PC = None
+            ruta_limpiar_final = _RUTA_VOZ_ACTUAL
+            _RUTA_VOZ_ACTUAL = None
+            proc_muerto = True
+        else:
+            proc_muerto = proc is None
 
-        return not sesiones_vivas and not terminaciones_vivas and proc_muerto
+    if ruta_limpiar_final:
+        _eliminar_archivo_seguro(ruta_limpiar_final)
+
+    return (
+        not sesiones_vivas
+        and not terminaciones_vivas
+        and not sintesis_vivas
+        and not cola_viva
+        and proc_muerto
+    )
 
 
 def _limpieza_al_salir() -> None:
@@ -416,7 +640,11 @@ async def generar_voz_local(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        await proceso.communicate(entrada)
+        try:
+            await proceso.communicate(entrada)
+        except asyncio.CancelledError:
+            await _terminar_y_esperar_subproceso_sintesis(proceso)
+            raise
 
         if proceso.returncode != 0 or not os.path.exists(ruta_wav):
             return False
@@ -430,7 +658,11 @@ async def generar_voz_local(
             "-i", ruta_wav, "-c:a", "libmp3lame", "-q:a", "3", ruta_salida,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        await proceso.communicate()
+        try:
+            await proceso.communicate()
+        except asyncio.CancelledError:
+            await _terminar_y_esperar_subproceso_sintesis(proceso)
+            raise
         return proceso.returncode == 0
     finally:
         if os.path.exists(ruta_wav):
@@ -473,7 +705,11 @@ async def generar_voz_edge(
             "-c:a", "libmp3lame", "-q:a", "3", ruta_salida,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
-        _, error = await proceso.communicate()
+        try:
+            _, error = await proceso.communicate()
+        except asyncio.CancelledError:
+            await _terminar_y_esperar_subproceso_sintesis(proceso)
+            raise
 
         if proceso.returncode != 0:
             err_msg = error.decode(errors="replace")[:200] if error else ""
@@ -533,26 +769,49 @@ async def hablar_por_parlantes(
     tarea_actual = asyncio.current_task()
     if tarea_actual is None:
         return
+    loop_actual = asyncio.get_running_loop()
 
     with _MUTEX_ESTADO:
         if _SHUTDOWN_INICIADO:
             return
+        epoch_turno_ctx = _EPOCH_TURNO_PC_CTX.get()
+        if epoch_turno_ctx is not None and epoch_turno_ctx != _EPOCH_INTERRUPCION:
+            return
         _SESIONES_ACTIVAS.add(tarea_actual)
         epoch_sesion = _EPOCH_INTERRUPCION
+        entrada = _EntradaColaTTS(
+            epoch=epoch_sesion,
+            evento=asyncio.Event(),
+            loop=loop_actual,
+            texto=texto,
+        )
+        if not _COLA_VOZ_PC:
+            entrada.en_curso = True
+            entrada.evento.set()
+        _COLA_VOZ_PC.append(entrada)
 
     ruta_respuesta = None
     proceso = None
     mi_token = object()
+    tarea_sintesis: Optional[asyncio.Task] = None
 
     try:
+        if not entrada.evento.is_set():
+            await entrada.evento.wait()
+
+        with _MUTEX_ESTADO:
+            if entrada.cancelada or _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
+                return
+            entrada.en_curso = True
+
         try:
             ruta_respuesta = _crear_archivo_seguro()
         except Exception as e:
             print(f"[!] Error al crear archivo seguro para TTS: {e}")
             return
 
-        try:
-            await generar_voz(
+        tarea_sintesis = asyncio.create_task(
+            generar_voz(
                 texto,
                 ruta_respuesta,
                 efecto=efecto,
@@ -560,18 +819,60 @@ async def hablar_por_parlantes(
                 voz_edge=voz_edge,
                 piper_modelo=piper_modelo,
             )
+        )
+        def _limpiar_sintesis_callback(t: asyncio.Task) -> None:
+            with _MUTEX_ESTADO:
+                _TAREAS_SINTESIS_ACTIVAS.pop(t, None)
+
+        abortar_sintesis = False
+        with _MUTEX_ESTADO:
+            if entrada.cancelada or _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
+                abortar_sintesis = True
+            else:
+                _TAREAS_SINTESIS_ACTIVAS[tarea_sintesis] = (epoch_sesion, loop_actual)
+                tarea_sintesis.add_done_callback(_limpiar_sintesis_callback)
+
+        if abortar_sintesis:
+            tarea_sintesis.cancel()
+            try:
+                await asyncio.gather(tarea_sintesis, return_exceptions=True)
+            except asyncio.CancelledError:
+                if callable(getattr(tarea_actual, "cancelling", None)) and tarea_actual.cancelling() > 0:
+                    raise
+            finally:
+                if tarea_sintesis.done():
+                    with _MUTEX_ESTADO:
+                        _TAREAS_SINTESIS_ACTIVAS.pop(tarea_sintesis, None)
+            return
+
+        try:
+            await tarea_sintesis
+        except asyncio.CancelledError:
+            if callable(getattr(tarea_actual, "cancelling", None)) and tarea_actual.cancelling() > 0:
+                raise
+            return
         except Exception as e:
             print(f"[!] Error al generar voz: {e}")
             return
+        finally:
+            if not tarea_sintesis.done():
+                tarea_sintesis.cancel()
+                try:
+                    await asyncio.gather(tarea_sintesis, return_exceptions=True)
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if tarea_sintesis.done():
+                with _MUTEX_ESTADO:
+                    _TAREAS_SINTESIS_ACTIVAS.pop(tarea_sintesis, None)
 
         with _MUTEX_ESTADO:
-            if _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
+            if entrada.cancelada or _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
                 return
 
         lock_transicion = _obtener_lock_transicion()
         async with lock_transicion:
             with _MUTEX_ESTADO:
-                if _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
+                if entrada.cancelada or _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
                     return
 
                 proceso_anterior = _PROCESO_VOZ_PC
@@ -581,7 +882,7 @@ async def hablar_por_parlantes(
                 await _esperar_o_matar_proceso_coordinado(proceso_anterior, ruta_anterior)
 
             with _MUTEX_ESTADO:
-                if _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
+                if entrada.cancelada or _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
                     return
 
             try:
@@ -597,7 +898,7 @@ async def hablar_por_parlantes(
             proceso = nuevo_proceso
 
             with _MUTEX_ESTADO:
-                if _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
+                if entrada.cancelada or _EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO:
                     _PROCESO_VOZ_PC = proceso
                     _RUTA_VOZ_ACTUAL = ruta_respuesta
                     _TOKEN_ACTUAL = None
@@ -619,7 +920,11 @@ async def hablar_por_parlantes(
                 break
 
             with _MUTEX_ESTADO:
-                interrumpido = (_EPOCH_INTERRUPCION != epoch_sesion or _SHUTDOWN_INICIADO)
+                interrumpido = (
+                    entrada.cancelada
+                    or _EPOCH_INTERRUPCION != epoch_sesion
+                    or _SHUTDOWN_INICIADO
+                )
 
             if interrumpido:
                 await _esperar_o_matar_proceso_coordinado(proceso, ruta_respuesta)
@@ -646,8 +951,22 @@ async def hablar_por_parlantes(
 
             _actualizar_avatar_seguro(mi_token, epoch_sesion, callback_avatar, "quieta")
         finally:
+            siguiente_a_despertar: Optional[_EntradaColaTTS] = None
             with _MUTEX_ESTADO:
+                try:
+                    _COLA_VOZ_PC.remove(entrada)
+                except ValueError:
+                    pass
+                if _COLA_VOZ_PC:
+                    siguiente = _COLA_VOZ_PC[0]
+                    if not siguiente.en_curso and not siguiente.cancelada and not _SHUTDOWN_INICIADO:
+                        siguiente.en_curso = True
+                        siguiente_a_despertar = siguiente
+                    elif siguiente.cancelada and not siguiente.evento.is_set():
+                        siguiente_a_despertar = siguiente
                 _SESIONES_ACTIVAS.discard(tarea_actual)
+            if siguiente_a_despertar is not None:
+                _despertar_entrada_cola(siguiente_a_despertar)
 
 
 def limpiar_audios_viejos(carpeta: str = CARPETA_AUDIOS, minutos: int = MINUTOS_VIDA_ARCHIVOS) -> None:
@@ -700,6 +1019,9 @@ async def generar_audio_para_telefono(
         )
         print(f"[*] Audio para teléfono generado: {ruta_archivo}")
         return f"/audios/{nombre_archivo}"
+    except asyncio.CancelledError:
+        _eliminar_archivo_seguro(ruta_archivo)
+        raise
     except Exception as e:
         print(f"[!] Falló la generación de voz para teléfono: {e}")
         _eliminar_archivo_seguro(ruta_archivo)
